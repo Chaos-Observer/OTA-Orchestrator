@@ -169,7 +169,6 @@ class DeviceTask:
     error_code: str = ""
     log_ref: str = ""
     confirmed: bool = False
-    message: str = ""
     last_ts: str = ""        # v1.1：最近一次被接受的回传时间戳，旧帧拒收
     updated_at: float = 0.0  # v1.1：框架时钟（epoch 秒），用于超时判定
     claimed_by: str = ""     # v1.3：执行器租约持有者
@@ -179,6 +178,7 @@ class DeviceTask:
     resources: List[str] = field(default_factory=list)
     stage: str = ""
     progress: int = -1
+    message: str = ""
 
 
 @dataclass
