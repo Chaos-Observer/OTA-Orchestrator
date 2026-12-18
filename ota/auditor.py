@@ -873,6 +873,7 @@ class AuditLog:
         """手工触发一次轮转（运维命令 / 验证用）。"""
         with self._lock:
             with self._gate.critical():
+                self._adopt_segments()
                 self._read_new_lines()
                 return self._rotate()
 
@@ -888,8 +889,10 @@ class AuditLog:
         """追加事件并落盘（跨进程安全）。"""
         with self._lock:
             with self._gate.critical():
-                self._read_new_lines()      # 先吃掉其他进程写入的尾部
-                self._ensure_active()       # 上次轮转中断则补出接链事件
+                # 新段可能已与旧段等长或更长，不能仅靠文件缩小判断换段。
+                self._adopt_segments()
+                self._ensure_active()
+                self._read_new_lines()
                 if self._need_rotate():
                     self._rotate()
                 prev = self._events[-1].hash if self._events else "GENESIS"
