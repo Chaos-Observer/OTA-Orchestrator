@@ -25,17 +25,13 @@ class SimNode:
 
     def report(self, status: Optional[str] = None) -> bool:
         """向上级上报当前视图（无上级则只更新本级）。"""
-        aggregate = status if status is not None else self.fw.view_status
         if self.upper is None:
             return True
-        payload = {"status": aggregate, "from_level": self.level,
-                   "from_node": self.node_id}
+        payload = self.fw.cascade_report(status)
 
         def deliver(p: dict):
-            # Framework.report_up(upper) 的调用者是下级：self.fw.report_up(上级.fw)
-            self.fw.report_up(self.upper.fw, p["status"])
-            # 中间层收到后自动继续向上转发，不重算
-            if self.upper.upper is not None:
+            ack = self.upper.fw.receive_report(p)
+            if ack["accepted"] and self.upper.upper is not None:
                 self.clock.after(0.01, self.upper.report,
                                  "node.%s.forward" % self.upper.node_id)
 
