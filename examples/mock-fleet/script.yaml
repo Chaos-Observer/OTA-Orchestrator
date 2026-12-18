@@ -1,0 +1,12 @@
+protocol_version: "2.0"
+script_set_id: mock-upgrade
+script_version: "1.0.0"
+script_hash: mock-only
+files: {}
+capabilities: {upgrade: upgrade.py}
+workflow: {switch: [upgrade]}
+parameter_schema:
+  series: {type: string, scope: instance, required: true}
+  interface: {type: string, scope: target, required: true}
+  address: {type: integer, scope: target, required: true}
+  fail_on: {type: string, scope: target}

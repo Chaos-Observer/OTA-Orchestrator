@@ -6,9 +6,9 @@
   config/rules.schema.yaml
   config/types/*.yaml
   config/instances/<instance>.yaml
-  config/manifests/*.json （可选 --with-archives）
-  scripts/<set_id>/<version>/  七个入口 + script.yaml
-  archives/...                  版本档实体（仅 --with-archives）
+  config/manifests/*.json （本实例版本集）
+  scripts/<set_id>/<version>/  生效入口、声明依赖和 script.yaml
+  config/archives/...           版本档实体（仅 --with-archives）
 
 不打包：ota.db 的切换单/任务/锁/租约、audit.wal、目标指针当前值、设备成员快照。
 原因：这些是现场事实，迁移后必须重新对齐。
@@ -22,19 +22,19 @@ import os
 import shutil
 import tarfile
 import tempfile
+import time
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Dict, List
 
 import yaml
 
-from .rules import (load_instance, load_rule_template, load_type_template,
-                    validate_instance)
+from .rules import (load_archive, load_instance, load_rule_template, load_type_template,
+                    validate_archive, validate_instance)
+
+from .script_contract import entries_for, entry_file
 
 BUNDLE_VERSION = "1.0"
-SCRIPT_ENTRYPOINTS = [
-    "precheck", "fetch_artifacts", "build_manifest", "apply_update",
-    "self_accept", "handle_failure", "handle_rollback",
-]
 
 
 def _now() -> str:
@@ -57,10 +57,91 @@ def _safe_rel(path: str, root: str) -> str:
     return rel.replace("\\", "/")
 
 
-def _add(tar: tarfile.TarFile, path: str, arcname: str, entries: List[dict]) -> None:
-    tar.add(path, arcname=arcname, recursive=False)
-    entries.append({"path": arcname, "sha256": file_hash(path),
-                    "size": os.path.getsize(path)})
+def _segment(value):
+    if (not isinstance(value, str) or not value or value in (".", "..")
+            or any(c in value for c in "/\\:")):
+        raise ValueError("迁移路径字段无效: " + str(value))
+    return value
+
+
+def _find_instance(directory, iid):
+    matches = []
+    for path in sorted(Path(directory).glob("*.yaml")):
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except yaml.YAMLError:
+            continue
+        if isinstance(doc, dict) and doc.get("instance_id") == iid:
+            matches.append(str(path))
+    if len(matches) > 1:
+        raise ValueError("同一实例 ID 存在多个定义: " + iid)
+    return matches[0] if matches else None
+
+
+def _program_dir(inst, root):
+    ref = inst.script_ref
+    sid, ver = _segment(ref.script_set_id), _segment(ref.script_version)
+    if ref.script_dir:
+        if not os.path.isdir(ref.script_dir):
+            raise ValueError("实例指定的程序目录不存在: " + ref.script_dir)
+        return ref.script_dir
+    direct = Path(root) / sid / ver
+    if direct.is_dir():
+        return str(direct)
+    # A deployment may use a different directory name than its script_set_id.
+    matches = []
+    for path in Path(root).glob("*/*/script.yaml"):
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except yaml.YAMLError:
+            continue
+        if (isinstance(doc, dict) and doc.get("script_set_id") == sid
+                and doc.get("script_version") == ver):
+            matches.append(str(path.parent))
+    if len(matches) > 1:
+        raise ValueError("存在多份同版本程序集，请在实例中明确指定 script_dir")
+    return matches[0] if matches else ""
+
+
+def _artifacts(meta):
+    for item in meta.get("artifact_list", []):
+        name = _segment(item.get("name"))
+        yield Path("archives", _segment(meta["version_set_id"]),
+                   _segment(meta["version"]), name), item
+
+
+def _check_artifact(path, item):
+    if item.get("size") is not None and item["size"] != path.stat().st_size:
+        raise ValueError("制品大小不符: " + path.name)
+    digest = item.get("hash", "")
+    if digest.startswith("sha256:") and file_hash(path) != digest:
+        raise ValueError("制品 SHA-256 不符: " + path.name)
+
+
+def _pack_versions(config_root, dest, version_set, offline):
+    root = Path(config_root)
+    versions, included, missing = [], [], []
+    for path in sorted((root / "manifests").glob("*.json")):
+        meta = json.loads(path.read_text(encoding="utf-8-sig"))
+        if meta.get("version_set_id") != version_set:
+            continue
+        versions.append(meta["version"])
+        (dest / "manifests").mkdir(exist_ok=True)
+        shutil.copy2(path, dest / "manifests" / path.name)
+        if not offline:
+            continue
+        for rel, item in _artifacts(meta):
+            source = root / rel
+            if not source.is_file():
+                missing.append(rel.as_posix())
+                continue
+            if root.resolve() not in source.resolve().parents:
+                raise ValueError("升级文件超出配置目录")
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest / rel)
+            _check_artifact(dest / rel, item)
+            included.append(rel.as_posix())
+    return dict(versions=versions, artifacts=included, missing_artifacts=missing)
 
 
 def create_bundle(instance_id: str, config_root: str, output: str,
@@ -70,65 +151,56 @@ def create_bundle(instance_id: str, config_root: str, output: str,
     idir = os.path.join(config_root, "instances")
     if not os.path.isdir(idir):
         raise ValueError("实例配置目录不存在: " + idir)
-    candidates = [os.path.join(idir, instance_id + ".yaml")]
-    # 实例 ID 与文件名可能不同（如 inst-robot-mcu-v2 vs robot-mcu-v2.yaml）
-    for fn in sorted(os.listdir(idir)):
-        if fn.endswith(".yaml") and fn[:-5] in instance_id:
-            candidates.append(os.path.join(idir, fn))
-    inst_path = next((p for p in candidates if os.path.isfile(p)), None)
+    inst_path = _find_instance(idir, instance_id)
     if not inst_path:
-        raise ValueError("实例配置不存在: " + candidates[0])
+        raise ValueError("实例配置不存在: " + instance_id)
     inst = load_instance(inst_path)
     instance_id = inst.instance_id   # 用实例 ID 作为包内标识
     rules = load_rule_template(os.path.join(config_root, "rules.schema.yaml"))
-    tt_path = os.path.join(config_root, "types", inst.type_id + ".yaml")
+    tt_path = os.path.join(config_root, "types", _segment(inst.type_id) + ".yaml")
     if not os.path.isfile(tt_path):
         raise ValueError("类型模板不存在: " + tt_path)
     load_type_template(tt_path)   # 校验可解析
 
     entries: List[dict] = []
     with tempfile.TemporaryDirectory() as tmp:
-        # 复制配置文件到临时目录，按包内路径组织
         layout = os.path.join(tmp, "payload")
-        for sub in ("rules.schema.yaml", "types", "instances", "manifests"):
-            src = os.path.join(config_root, sub)
-            dst = os.path.join(layout, "config", sub)
-            if os.path.isdir(src):
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                import shutil
-                shutil.copytree(src, dst)
-            elif os.path.isfile(src):
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                import shutil
-                shutil.copy2(src, dst)
-        # 设备成员按策略裁剪：默认只保留选择器，清空快照。
-        # 用 YAML 解析而不是逐行文本替换（审查发现：行首匹配对缩进/流式写法
-        # 都会裁剪失败，甚至产出无法解析的文件）。
-        inst_file = os.path.join(layout, "config", "instances", os.path.basename(inst_path))
+        config = Path(layout) / "config"
+        (config / "types").mkdir(parents=True)
+        (config / "instances").mkdir()
+        shutil.copy2(tt_path, config / "types")
+        shutil.copy2(Path(config_root) / "rules.schema.yaml", config)
+        contents = _pack_versions(config_root, config, inst.target_version_ptr.version_set,
+                                  with_archives)
+        raw_inst = yaml.safe_load(Path(inst_path).read_text(encoding="utf-8-sig"))
+        raw_inst["script_ref"].pop("script_dir", None)
         if not with_members:
-            with open(inst_file, "r", encoding="utf-8") as f:
-                raw_inst = yaml.safe_load(f) or {}
+            raw_inst.pop("targets", None)
             raw_inst["member_snapshot"] = {"captured_at": "", "device_ids": []}
-            with open(inst_file, "w", encoding="utf-8", newline="\n") as f:
-                yaml.safe_dump(raw_inst, f, allow_unicode=True, sort_keys=False)
-
-        # 脚本集：按 ScriptRef.script_dir 或 scripts_root/<id>/<version>
-        script_dir = inst.script_ref.script_dir or (
-            os.path.join(scripts_root, inst.script_ref.script_set_id,
-                         inst.script_ref.script_version) if scripts_root else "")
+        (config / "instances" / Path(inst_path).name).write_text(
+            yaml.safe_dump(raw_inst, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        script_dir = _program_dir(inst, scripts_root or os.path.join(config_root, "scripts"))
+        contents["has_program"] = bool(script_dir)
         script_files = []
         if script_dir and os.path.isdir(script_dir):
-            for entry in SCRIPT_ENTRYPOINTS:
-                p = os.path.join(script_dir, entry)
-                if os.path.isfile(p):
-                    script_files.append(p)
+            from .program import resolve
+            from .monitoring import policy
+            cfg = policy(inst)
+            extra = [cfg["entry"]] if cfg["mode"] in ("manual", "polling", "hybrid") else []
+            spec = resolve(script_dir, inst.script_ref.program, extra_entries=extra)
+            files = ([item["file"] for item in spec["files"].values()]
+                     if spec else entries_for(script_dir))
+            for entry in dict.fromkeys(files):
+                p = entry_file(script_dir, entry)
+                if not os.path.isfile(p):
+                    raise ValueError("缺少程序入口: " + entry)
+                script_files.append(p)
             if not script_files:
                 raise ValueError("脚本目录内没有找到入口: " + script_dir)
             arcprefix = "scripts/%s/%s" % (inst.script_ref.script_set_id,
                                            inst.script_ref.script_version)
             sd = os.path.join(layout, arcprefix)
             os.makedirs(sd, exist_ok=True)
-            import shutil
             for p in script_files:
                 shutil.copy2(p, os.path.join(sd, os.path.basename(p)))
             meta = {
@@ -137,6 +209,22 @@ def create_bundle(instance_id: str, config_root: str, output: str,
                 "script_hash": inst.script_ref.script_hash,
                 "files": {os.path.basename(p): file_hash(p) for p in script_files},
             }
+            from .parameters import dependency
+            original = {}
+            definition = Path(script_dir) / "script.yaml"
+            if definition.is_file():
+                original = yaml.safe_load(definition.read_text(encoding="utf-8-sig"))
+            for name in original.get("dependencies", []):
+                source = dependency(script_dir, name)
+                dest = os.path.join(sd, name)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(source, dest)
+                digest = file_hash(dest)
+                if spec and digest.split(":")[-1] != spec["dependencies"].get(name):
+                    raise ValueError("打包期间依赖文件已变更 " + name)
+                meta["files"][name] = digest
+            original.update(meta)
+            meta = original
             with open(os.path.join(sd, "script.yaml"), "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False, indent=2, sort_keys=True)
 
@@ -148,7 +236,7 @@ def create_bundle(instance_id: str, config_root: str, output: str,
                                 "sha256": file_hash(p), "size": os.path.getsize(p)})
 
         manifest = {
-            "bundle_version": BUNDLE_VERSION,
+            **contents, "bundle_version": BUNDLE_VERSION,
             "created_at": _now(), "created_by": operator,
             "instance_id": instance_id, "device_type": inst.device_type,
             "type_id": inst.type_id, "rule_version": rules.rule_version,
@@ -169,7 +257,7 @@ def create_bundle(instance_id: str, config_root: str, output: str,
         with tarfile.open(output, "w:gz") as tar:
             tar.add(mf, arcname="manifest.json")
             tar.add(layout, arcname="payload")
-    return {"bundle": output, "instance_id": instance_id,
+    return {**contents, "bundle": output, "instance_id": instance_id,
             "files": len(manifest["entries"]),
             "bundle_hash": manifest["bundle_hash"],
             "size": os.path.getsize(output)}
@@ -195,13 +283,24 @@ def inspect_bundle(path: str, verify: bool = False) -> dict:
             raise ValueError("不支持的包版本: " + str(manifest.get("bundle_version")))
         problems = []
         if verify:
+            listed = {e["path"] for e in manifest.get("entries", [])}
+            listed.add("manifest.json")
+            if len(names) != len(set(names)):
+                problems.append({"path": "payload", "reason": "包内路径重复"})
+            for item in tar.getmembers():
+                _check_path(item.name)
+                if not item.isdir() and (not item.isfile() or item.name not in listed):
+                    problems.append({"path": item.name, "reason": "未声明的文件或类型"})
             for e in manifest.get("entries", []):
                 name = _check_path(e["path"])
                 try:
                     member = tar.getmember(name)
                     if member.isfile():
-                        h = "sha256:" + hashlib.sha256(
-                            tar.extractfile(member).read()).hexdigest()
+                        digest = hashlib.sha256()
+                        with tar.extractfile(member) as stream:
+                            for block in iter(lambda: stream.read(131072), b""):
+                                digest.update(block)
+                        h = "sha256:" + digest.hexdigest()
                         if h != e["sha256"]:
                             problems.append({"path": name, "reason": "哈希不符"})
                     else:
@@ -230,7 +329,8 @@ def inspect_bundle(path: str, verify: bool = False) -> dict:
 
 
 def import_bundle(path: str, config_root: str, scripts_root: str = "",
-                  operator: str = "cli", force: bool = False) -> dict:
+                  operator: str = "cli", force: bool = False, *,
+                  targets=None, dry_run: bool = False) -> dict:
     """导入迁移包：先校验，再精准落地配置与脚本；不触碰运行时状态。
 
     只落地这个实例真正需要的文件（审查发现：旧实现整目录覆盖 types/manifests/
@@ -271,18 +371,47 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
                     break
         if not src_inst:
             raise ValueError("迁移包内找不到实例配置: " + iid)
+        raw = yaml.safe_load(Path(src_inst).read_text(encoding="utf-8-sig"))
+        ref = raw["script_ref"]
+        sid, ver = _segment(ref["script_set_id"]), _segment(ref["script_version"])
+        src_dir = os.path.join(payload, "scripts", sid, ver)
+        dst_dir = os.path.abspath(os.path.join(scripts_root or os.path.join(config_root, "scripts"),
+                                               sid, ver))
+        ref.pop("script_dir", None)
+        if os.path.isdir(src_dir):
+            ref["script_dir"] = dst_dir
+        if targets is not None:
+            if not isinstance(targets, list) or not targets:
+                raise ValueError("目标清单必须提供非空 targets 数组")
+            raw.pop("member_snapshot", None)
+            raw["targets"] = targets
+        config = Path(config_root).resolve()
+        if (ref.get("script_dir") and (config.parent / "node.yaml").is_file()
+                and Path(dst_dir).is_relative_to(config)):
+            ref["script_dir"] = "@config/" + Path(dst_dir).relative_to(config).as_posix()
+        Path(src_inst).write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False),
+                                  encoding="utf-8")
         inst = load_instance(src_inst)
-
-        # 落地文件名沿用包内文件名；现场已有同实例的文件时复用现场名字
-        inst_dest = os.path.join(idir, os.path.basename(src_inst))
-        if os.path.isdir(idir):
-            for fn in sorted(os.listdir(idir)):
-                cand = os.path.join(idir, fn)
-                if (fn.endswith(".yaml") and fn[:-5] in iid
-                        and cand != inst_dest and os.path.isfile(cand)):
-                    inst_dest = cand
-                    break
-        if os.path.exists(inst_dest) and not force:
+        from .targets import target_index
+        enabled = target_index(inst)
+        if targets is not None and not enabled:
+            raise ValueError("替换后的目标清单没有启用的设备")
+        if os.path.isdir(src_dir):
+            from .monitoring import policy
+            from .parameters import effective
+            from .program import resolve
+            cfg = policy(inst)
+            extra = [cfg["entry"]] if cfg["mode"] in ("manual", "polling", "hybrid") else []
+            spec = resolve(src_dir, inst.script_ref.program, extra_entries=extra)
+            if spec:
+                for key, row in enabled.items():
+                    effective(spec, row.get("parameters", {}), key)
+        inst_dest = _find_instance(idir, iid)
+        if not inst_dest:
+            inst_dest = os.path.join(idir, os.path.basename(src_inst))
+            if os.path.exists(inst_dest):
+                raise ValueError("已有其他实例占用同名文件: " + inst_dest)
+        elif not force:
             raise ValueError("实例配置已存在，使用 force=True 覆盖: " + inst_dest)
 
         dst_rules = os.path.join(config_root, "rules.schema.yaml")
@@ -292,30 +421,97 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
             rules = load_rule_template(dst_rules)
         elif os.path.isfile(src_rules):
             rules = load_rule_template(src_rules)
-        src_tt = os.path.join(src, "types", inst.type_id + ".yaml")
+        src_tt = os.path.join(src, "types", _segment(inst.type_id) + ".yaml")
         if not os.path.isfile(src_tt):
             raise ValueError("迁移包缺少类型模板: " + inst.type_id)
-        tt = load_type_template(src_tt)
+        dst_tt = os.path.join(config_root, "types", inst.type_id + ".yaml")
+        tt = load_type_template(dst_tt if os.path.isfile(dst_tt) else src_tt)
         # 迁移默认清空成员快照，这里不把"缺少成员快照"当错误
         errors = (validate_instance(inst, tt, rules, require_members=False)
                   if rules else [])
         if errors:
             raise ValueError("实例配置与目标规则不一致: " + "; ".join(errors))
 
+        # Check all destination versions before landing any instance configuration.
+        script_plan = []
+        for root, _, names in os.walk(src_dir):
+            for name in sorted(names):
+                source = os.path.join(root, name)
+                rel = os.path.relpath(source, src_dir)
+                dest = os.path.join(dst_dir, rel)
+                if os.path.exists(dest) and file_hash(source) != file_hash(dest):
+                    raise ValueError("同版本程序集文件冲突，请发布新版本: " + rel)
+                script_plan.append((source, dest, os.path.join(sid, ver, rel)))
+
+        version_set = inst.target_version_ptr.version_set
+        version_plan = []
+        versions, artifacts = [], []
+        existing = {}
+        for path in Path(config_root, "manifests").glob("*.json"):
+            old = json.loads(path.read_text(encoding="utf-8-sig"))
+            if old.get("version_set_id") != version_set:
+                continue
+            key = (version_set, old["version"])
+            if key in existing:
+                raise ValueError("目标目录有重复版本档: %s %s" % key)
+            existing[key] = (path, old)
+        for path in sorted(Path(src, "manifests").glob("*.json")):
+            meta = json.loads(path.read_text(encoding="utf-8-sig"))
+            if meta.get("version_set_id") != version_set:
+                continue
+            version = meta["version"]
+            dest = Path(config_root, "manifests", path.name)
+            previous = existing.get((version_set, version))
+            if previous:
+                dest, old = previous
+                if old != meta:
+                    raise ValueError("版本档冲突: %s %s" % (version_set, version))
+            elif dest.exists():
+                raise ValueError("其他版本档已占用文件: " + path.name)
+            errors = validate_archive(load_archive(str(path)), tt)
+            if errors:
+                raise ValueError("目标现场不接受版本档 %s: %s" % (version, "，".join(errors)))
+            if version in versions:
+                raise ValueError("版本档重复: " + version)
+            versions.append(version)
+            version_plan.append((str(path), str(dest)))
+            if mf.get("artifacts"):
+                for rel, item in _artifacts(meta):
+                    if rel.as_posix() not in mf["artifacts"]:
+                        continue
+                    source = Path(src) / rel
+                    dest = Path(config_root) / rel
+                    _check_artifact(source, item)
+                    if dest.exists() and file_hash(source) != file_hash(dest):
+                        raise ValueError("同版本升级文件冲突: " + str(rel))
+                    artifacts.append(rel.as_posix())
+                    version_plan.append((str(source), str(dest)))
+        if sorted(artifacts) != sorted(mf.get("artifacts", [])):
+            raise ValueError("升级文件与版本档不一致")
+
         # ---- 精准落地 ----
         landed: List[str] = []
         skipped: List[Dict] = []
+        planned = []
 
         def land(src_path: str, dst_path: str, overwrite: bool) -> None:
             rel = os.path.relpath(dst_path, config_root)
             if os.path.exists(dst_path) and not overwrite:
                 skipped.append({"path": rel, "reason": "已存在，未覆盖"})
                 return
+            planned.append(rel)
+            if dry_run:
+                return
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
             # 原子落地：直接 copy2 中途失败会留下半截 YAML/JSON，下次加载解析失败。
-            # 先复制到带 pid 的临时文件再替换；Windows 上目标被占用时重试。
-            tmp = "%s.%d.tmp" % (dst_path, os.getpid())
-            shutil.copy2(src_path, tmp)
+            # 先复制到同目录的独立临时文件再替换；Windows 上目标被占用时重试。
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst_path), delete=False) as handle:
+                tmp = handle.name
+            try:
+                shutil.copy2(src_path, tmp)
+            except OSError:
+                os.remove(tmp)
+                raise
             last: Exception = OSError("replace 未执行")
             done = False
             for _ in range(20):
@@ -341,44 +537,39 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
         # 覆盖会连带改掉其他实例的行为，默认永不覆盖（审查发现）。
         if os.path.isfile(src_rules):
             land(src_rules, dst_rules, False)
-        land(src_tt, os.path.join(config_root, "types", inst.type_id + ".yaml"), False)
-        land(src_inst, inst_dest, True)
-
-        version_set = inst.target_version_ptr.version_set
-        src_mdir = os.path.join(src, "manifests")
-        if os.path.isdir(src_mdir):
-            for fn in sorted(os.listdir(src_mdir)):
-                if not fn.endswith(".json"):
-                    continue
-                try:
-                    with open(os.path.join(src_mdir, fn), "r", encoding="utf-8") as f:
-                        meta = json.load(f)
-                except (ValueError, OSError):
-                    continue
-                if meta.get("version_set_id") != version_set:
-                    continue      # 其他版本集不导入
-                land(os.path.join(src_mdir, fn),
-                     os.path.join(config_root, "manifests", fn), False)
-
-        # ---- 脚本：落到 scripts_root/<set>/<version> ----
-        sc = os.path.join(payload, "scripts")
+        land(src_tt, dst_tt, False)
+        for source, dest in version_plan:
+            land(source, dest, False)
         copied = []
-        if os.path.isdir(sc) and scripts_root:
-            for sid in os.listdir(sc):
-                for ver in os.listdir(os.path.join(sc, sid)):
-                    src_dir = os.path.join(sc, sid, ver)
-                    dst_dir = os.path.join(scripts_root, sid, ver)
-                    os.makedirs(dst_dir, exist_ok=True)
-                    for fn in os.listdir(src_dir):
-                        shutil.copy2(os.path.join(src_dir, fn),
-                                     os.path.join(dst_dir, fn))
-                        copied.append(os.path.join(sid, ver, fn))
+        for source, dest, rel in script_plan:
+            if not os.path.isfile(dest):
+                land(source, dest, False)
+                if not dry_run:
+                    copied.append(rel)
+        # 依赖到位后最后发布实例，避免监视器抢先加载。
+        land(src_inst, inst_dest, True)
+        notes = []
+        if not versions:
+            notes.append("未随包提供版本清单")
+        if not script_plan:
+            notes.append("包内无程序，需在目标端配置执行目录")
+        if not enabled:
+            notes.append("需补齐启用的目标设备")
+        elif targets is None and mf.get("with_members"):
+            notes.append("已沿用源端清单，执行前请核对设备地址")
+        if mf.get("missing_artifacts"):
+            notes.append("未随包提供的升级文件 %d 个" % len(mf["missing_artifacts"]))
+        notes.append("预检完成，未写入目标目录" if dry_run else "仅导入定义，请核对后执行 init")
         return {
             "instance_id": iid, "config_root": config_root,
             "landed": landed, "skipped": skipped,
-            "needs_members": not inst.device_selector.member_snapshot,
+            "needs_members": not enabled, "enabled_targets": len(enabled),
+            "dry_run": dry_run, "planned": planned, "versions": versions,
+            "artifacts": artifacts, "missing_artifacts": mf.get("missing_artifacts", []),
+            "instance_file": inst_dest, "script_dir": dst_dir if script_plan else "",
+            "targets_replaced": targets is not None,
             "scripts_copied": copied, "with_members": mf.get("with_members", False),
             "validated": True,
-            "note": "运行时状态未导入；请在目标现场执行 init 与配置核对",
+            "note": "。".join(notes),
             "operator": operator,
         }
