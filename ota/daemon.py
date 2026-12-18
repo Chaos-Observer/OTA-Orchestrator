@@ -16,6 +16,7 @@ import json
 import os
 import threading
 import time
+from uuid import uuid4
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
@@ -50,7 +51,7 @@ class Daemon:
                  audit_batch_size: int = 0, executor=None,
                  config_watcher=None, on_config_change=None,
                  transport: Transport = None, audit_topic: str = "ota/audit",
-                 heartbeat_every: int = 0):
+                 heartbeat_every: int = 0, cascade_topic: str = "", upload_audit=None):
         self.fw = fw
         self.upper = upper
         self.interval = max(0.1, float(interval))
@@ -61,9 +62,29 @@ class Daemon:
         self.on_config_change = on_config_change
         self.transport = transport
         self.audit_topic = audit_topic
+        self.cascade_topic = cascade_topic
+        self.upload_audit = not cascade_topic if upload_audit is None else upload_audit
+        if cascade_topic and self.upper is None and self.transport is None:
+            raise ValueError("启用状态上报需要上级节点或传输通道")
+        if cascade_topic == audit_topic and cascade_topic:
+            raise ValueError("级联状态和审计需要使用不同的主题")
         self.heartbeat_every = max(0, int(heartbeat_every))
         self.cursor = self._load_cursor()
         self.rounds = 0
+        self._owner = uuid4().hex
+
+    def _record_round(self, status):
+        if self.fw.workspace is None:
+            return
+        with self.fw.store.transaction():
+            db = self.fw.store.conn
+            if status == "STOPPED":
+                db.execute("UPDATE daemon_heartbeat SET status=?, observed=? WHERE owner=?",
+                           (status, self.fw.clock(), self._owner))
+            else:
+                db.execute("INSERT OR REPLACE INTO daemon_heartbeat VALUES(1,?,?,?,?,?)",
+                           (self._owner, self.fw.clock(), self.interval,
+                            int(self.executor is not None), status))
 
     def _load_cursor(self) -> str:
         """读取上报游标。游标是 event_id（如 `E128`），不是索引。
@@ -169,10 +190,22 @@ class Daemon:
         executed = self.executor.execute_ready() if self.executor else []
         timeouts = self.fw.tick()
         stale = self.fw.scan_stale()
-        uploaded, upload_msg = self._upload_audit()
+        from .monitoring import poll_due
+        probe = poll_due(self.fw, getattr(self.executor, "script_dir", ""))
+        delivery = None
+        if self.cascade_topic:
+            frame = self.fw.cascade_report()
+            self.fw.view_status = frame["status"]
+            if self.transport:
+                delivery = {"published": self.transport.publish(self.cascade_topic, frame, qos=1)}
+            elif self.upper:
+                delivery = self.upper.receive_report(frame)
+        else:
+            self.fw.view_status = self.fw.cascade_status()["status"]
+        uploaded, upload_msg = self._upload_audit() if self.upload_audit else (False, "未启用审计上报")
         self.rounds += 1
         result = {
-            "round": self.rounds, "executed": executed, "timeouts": timeouts,
+            "round": self.rounds, "cascade": delivery, "probe": probe, "executed": executed, "timeouts": timeouts,
             "stale": stale, "audit_uploaded": uploaded, "audit_msg": upload_msg,
             "view": self.fw.view_status, "at": _now(),
         }
@@ -187,6 +220,7 @@ class Daemon:
                 "timeouts": len(timeouts), "stale": len(stale),
                 "audit_uploaded": uploaded, "config_changed": len(changed),
                 "view": result["view"]})
+        self._record_round("ONLINE")
         return result
 
     def run(self, stop_event: Optional[threading.Event] = None) -> None:
@@ -202,6 +236,7 @@ class Daemon:
                           (r["round"], r["view"], len(r["executed"]), len(r["timeouts"]),
                            len(r["stale"]), r["audit_msg"]), flush=True)
                 except Exception as e:  # 单轮失败不终止守护进程
+                    self._record_round("ERROR")
                     self.fw.append_audit("daemon_step_error", "daemon",
                                          {"error": str(e), "round": self.rounds})
                     print("[daemon] 单轮异常已记录: %s" % e, flush=True)
@@ -209,4 +244,5 @@ class Daemon:
         except KeyboardInterrupt:
             print("[daemon] 收到 Ctrl+C，退出", flush=True)
         finally:
+            self._record_round("STOPPED")
             print("[daemon] 已停止，共 %d 轮" % self.rounds, flush=True)
