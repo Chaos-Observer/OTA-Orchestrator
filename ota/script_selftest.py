@@ -23,13 +23,12 @@ script.yaml），不校验回传；`validate_result` 只校验字段与状态枚
 不要对生产脚本集执行 —— 入口可能真的去刷写设备。
 """
 
-from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 from .rules import RuleTemplate
-from .script_contract import ENTRYPOINTS, validate_script_dir
+from .script_contract import ENTRYPOINTS, validate_script_dir, workflow
 
-TERMINAL_ENTRIES = ("self_accept",)
+from .script_contract import check_frame, _parse_ts
 
 
 def mock_context(task_id: str = "SELFTEST-T1", version: str = "9.9.9",
@@ -52,68 +51,9 @@ def mock_context(task_id: str = "SELFTEST-T1", version: str = "9.9.9",
     }
 
 
-def _parse_ts(v) -> Optional[datetime]:
-    if not v:
-        return None
-    try:
-        d = datetime.fromisoformat(str(v))
-    except ValueError:
-        return None
-    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
-
-
-def check_frame(raw, rules: Optional[RuleTemplate], entry: str,
-               target_version: str) -> Dict:
-    """校验单个回传帧。返回 {errors: [...], hints: [...]}。"""
-    errors: List[str] = []
-    hints: List[str] = []
-    if not isinstance(raw, dict):
-        return {"errors": ["回传不是 JSON 对象"], "hints": []}
-
-    schema = (rules.script_result_schema if rules else None) or {}
-    required = list(schema.get("required_fields")
-                    or ["task_id", "status", "self_accept_result",
-                        "timestamp", "nonce"])
-    status = str(raw.get("status", "")).strip().upper()
-    if status == "RUNNING" and "self_accept_result" in required:
-        required.remove("self_accept_result")
-    for f in required:
-        if f not in raw:
-            errors.append("缺少字段: %s" % f)
-
-    allowed = schema.get("status_enum") or []
-    if allowed and status and status not in allowed:
-        errors.append("状态非法: %s（允许 %s）" % (status, allowed))
-    if not status:
-        errors.append("status 为空")
-
-    if not raw.get("nonce"):
-        errors.append("nonce 为空（幂等键缺失，框架无法去重）")
-    ts = _parse_ts(raw.get("timestamp"))
-    if ts is None:
-        errors.append("timestamp 缺失或无法解析: %r" % raw.get("timestamp"))
-
-    if status == "SUCCESS":
-        sa = raw.get("self_accept_result")
-        passed = sa.get("passed") if isinstance(sa, dict) else sa
-        if not passed:
-            hints.append("status=SUCCESS 但自验收未通过 -> "
-                         "框架会判 SELF_ACCEPT_FAILED 并转 WAIT_CONFIRM")
-        cur = raw.get("current_version", "")
-        if cur != target_version:
-            hints.append("status=SUCCESS 但 current_version=%s != 目标 %s -> "
-                         "框架会判 VERSION_MISMATCH" % (cur, target_version))
-    elif status in ("FAILED", "RETRYING") and entry not in TERMINAL_ENTRIES:
-        hints.append("过程入口 %s 返回 %s：框架会立即结束本轮并按该状态推进"
-                     % (entry, status))
-    if entry in TERMINAL_ENTRIES and status == "RUNNING":
-        hints.append("终态入口 self_accept 只返回 RUNNING：任务会一直等到超时")
-
-    return {"errors": errors, "hints": hints}
-
-
 def selftest_script_dir(script_dir: str, rules: Optional[RuleTemplate] = None,
-                        timeout_sec: int = 30) -> Dict:
+                        timeout_sec: int = 30, *, spec=None, target=None, instance_id="",
+                        probe_entry="") -> Dict:
     """对脚本集做接入自检，返回结构化结果。
 
     返回 {"ok": bool, "structure": [...], "entries": {entry: {...}},
@@ -121,20 +61,95 @@ def selftest_script_dir(script_dir: str, rules: Optional[RuleTemplate] = None,
     """
     from .scripts import invoke_script      # 延迟导入，避免循环依赖
 
-    structure = validate_script_dir(script_dir, rules)
+    structure = [] if spec else validate_script_dir(script_dir, rules)
     result = {"ok": not structure, "structure": structure, "entries": {},
               "errors": list(structure), "hints": []}
     if structure:
         return result
 
     version = "9.9.9"
+    from .program import resolve, context, validate_frame
+    spec = spec or resolve(script_dir)
+    if spec:
+        target = target or {}
+        from .parameters import effective
+        try:
+            effective(spec, target.get("parameters", {}), target.get("id", ""))
+        except ValueError as exc:
+            result.update(ok=False, errors=[str(exc)])
+            return result
+        # One file can serve several steps and control actions, each with its own contract.
+        checks = []
+        for kind, sequence in spec["workflow"].items():
+            for index, entry in enumerate(sequence):
+                checks.append(("%s/%d/%s" % (kind, index + 1, entry), kind, index,
+                               entry, entry, entry, index == len(sequence) - 1))
+        for action, name in spec["auxiliary"].items():
+            checks.append((action, "switch", 0, spec["workflow"]["switch"][0], action, name, False))
+        if probe_entry:
+            checks.append(("monitor/probe", "monitoring", 0, probe_entry, "probe", probe_entry, False))
+        for key, kind, index, step, action, name, final in checks:
+            data = {}
+            if action in ("on_failure", "finalize") and key == action:
+                data["outcome"] = {"status": "FAILED", "error_code": "SELFTEST"}
+            base = dict(mock_context(version=version), run_kind=kind, selftest=True)
+            if target:
+                base.update(instance_id=instance_id, device_id=target["id"], parameters=target.get("parameters", {}))
+            ctx = context(base,
+                          spec, dict(index=index, id="SELFTEST-OP", step=step, data=data), action)
+            raw = invoke_script(script_dir, spec["files"][name]["file"], ctx, timeout_sec)
+            errors = []
+            try:
+                validate_frame(raw, ctx)
+                status = raw["status"]
+                if key == "monitor/probe":
+                    from .monitoring import _validated
+                    _validated(raw.get("data"))
+                if key in ("pause", "resume", "cancel") and status in ("SUCCESS", "SKIPPED"):
+                    raise ValueError("控制回执需明确操作状态")
+                if status in ("RUNNING", "UNKNOWN", "PAUSED") and "query" not in spec["auxiliary"]:
+                    raise ValueError("非终态需要 query")
+                if final and status in ("SUCCESS", "SKIPPED") and (
+                        raw.get("current_version") != version or
+                        not raw.get("self_accept_result", {}).get("passed")):
+                    raise ValueError("末步成功需要目标版本和通过的验收结果")
+            except ValueError as exc:
+                errors.append(str(exc))
+                result["errors"].append(key + ": " + str(exc))
+            result["entries"][key] = dict(errors=errors, hints=[], raw_ok=not errors,
+                                           status=raw.get("status") if isinstance(raw, dict) else "")
+        result["ok"] = not result["errors"]
+        return result
+    config = workflow(script_dir)
+    if config:
+        for kind, sequence in config[0].items():
+            last = ""
+            for index, entry in enumerate(sequence):
+                key = "%s/%d/%s" % (kind, index + 1, entry)
+                ctx = mock_context(version=version, last_accepted_ts=last)
+                ctx.update(run_kind=kind, entrypoint=entry, step=index + 1, parameters=config[1])
+                raw = invoke_script(script_dir, entry, ctx, timeout_sec)
+                chk = check_frame(raw, rules, entry, version, ctx["task_id"], index + 1 == len(sequence))
+                frame = raw if isinstance(raw, dict) else {}
+                if _parse_ts(last) and _parse_ts(frame.get("timestamp")) and _parse_ts(frame["timestamp"]) < _parse_ts(last):
+                    chk["errors"].append("回传时间戳倒退")
+                if str(frame.get("error_code", "")).startswith(("SCRIPT_", "INVALID_JSON")):
+                    chk["errors"].append(frame["error_code"])
+                last = frame.get("timestamp", "")
+                result["entries"][key] = dict(chk, raw_ok=not chk["errors"], status=frame.get("status", ""))
+                for field in ("errors", "hints"):
+                    result[field].extend(key + ": " + msg for msg in chk[field])
+        result["ok"] = not result["errors"]
+        return result
     for entry in ENTRYPOINTS:
         item = {"errors": [], "hints": [], "status": "", "raw_ok": False}
         raw = invoke_script(script_dir, entry, mock_context(version=version),
                             timeout_sec=timeout_sec)
         item["raw_ok"] = isinstance(raw, dict) and "error_code" not in raw
         item["status"] = str(raw.get("status", "")) if isinstance(raw, dict) else ""
-        chk = check_frame(raw, rules, entry, version)
+        chk = check_frame(raw, rules, entry, version, "SELFTEST-T1")
+        if isinstance(raw, dict) and str(raw.get("error_code", "")).startswith(("SCRIPT_", "INVALID_JSON")):
+            chk["errors"].append(raw["error_code"])
         item["errors"] = chk["errors"]
         item["hints"] = chk["hints"]
         result["entries"][entry] = item
@@ -164,3 +179,35 @@ def selftest_script_dir(script_dir: str, rules: Optional[RuleTemplate] = None,
     result["errors"].extend(mono_err)
     result["ok"] = not result["errors"]
     return result
+
+
+def instance_check(inst, directory="", device="", invoke=False):
+    from .monitoring import policy
+    from .parameters import effective
+    from .program import resolve
+    from .targets import target_index
+
+    targets = target_index(inst)
+    if device:
+        if device not in targets:
+            raise ValueError("未找到启用目标 " + device)
+        targets = {device: targets[device]}
+    if not targets:
+        raise ValueError("没有可检查的执行目标")
+    directory = directory or inst.script_ref.script_dir
+    cfg = policy(inst)
+    monitor = cfg["entry"] if cfg["mode"] in ("manual", "polling", "hybrid") else ""
+    spec = resolve(directory, inst.script_ref.program, extra_entries=[monitor] if monitor else [])
+    if not spec:
+        raise ValueError("实例自检需要协议 2.0 程序集")
+    for key, target in targets.items():
+        effective(spec, target.get("parameters", {}), key)
+    results = []
+    for key, target in targets.items():
+        if not invoke:
+            results.append(dict(device_id=key, ok=True, errors=[]))
+            continue
+        result = selftest_script_dir(directory, spec=spec, target=target, instance_id=inst.instance_id,
+                                     probe_entry=monitor, timeout_sec=inst.strategy.timeout_sec)
+        results.append(dict(device_id=key, ok=result["ok"], errors=result["errors"]))
+    return results

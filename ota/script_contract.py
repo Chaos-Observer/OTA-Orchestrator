@@ -13,6 +13,8 @@
 """
 
 import os
+import re
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 import yaml
@@ -26,12 +28,64 @@ ENTRYPOINTS = [
 ]
 STAGE_ENTRIES = ["fetch_artifacts", "build_manifest", "apply_update"]
 FINAL_ENTRY = "self_accept"
+TERMINAL_ENTRIES = (FINAL_ENTRY,)
 
 CONTEXT_FIELDS = [
     "instance_id", "run_id", "task_id", "device_id", "target_version",
     "script_version", "strategy", "manifest", "archive",
 ]
 RESULT_FIELDS = ["task_id", "status", "timestamp", "nonce"]
+
+
+def workflow(path: str):
+    """未声明 workflow 时使用原七入口协议。只解析顺序和文件名。"""
+    meta = os.path.join(path, "script.yaml")
+    if not os.path.isfile(meta):
+        return None
+    with open(meta, encoding="utf-8") as stream:
+        data = yaml.safe_load(stream)
+    if not isinstance(data, dict):
+        raise ValueError("script.yaml 必须是对象")
+    if "workflow" not in data:
+        return None
+    flows = data["workflow"]
+    if not isinstance(flows, dict) or "switch" not in flows or set(flows) - {"switch", "rollback"}:
+        raise ValueError("workflow 需要 switch，可选 rollback")
+    for kind, entries in flows.items():
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("workflow.%s 必须是非空入口列表" % kind)
+        for name in entries:
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+                raise ValueError("入口应为脚本集目录内的文件名")
+    params = data.get("parameters", {})
+    if not isinstance(params, dict):
+        raise ValueError("parameters 必须是对象")
+    import json
+    try:
+        json.dumps(params, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("parameters 需要可序列化的 JSON 数据") from exc
+    return flows, params
+
+
+def entries_for(path):
+    from .program import resolve
+    spec = resolve(path)
+    if spec:
+        return list(dict.fromkeys(item["file"] for item in spec["files"].values()))
+    config = workflow(path)
+    if config is None:
+        return list(ENTRYPOINTS)
+    return list(dict.fromkeys(name for seq in config[0].values() for name in seq))
+
+
+def entry_file(directory, name):
+    """检查、执行和打包共享同一文件解析顺序，显式文件名优先。"""
+    path = os.path.join(directory, name)
+    for suffix in ("", ".exe", ".cmd", ".bat", ".py"):
+        if os.path.isfile(path + suffix):
+            return path + suffix
+    return path
 
 
 def _launch_declared(path: str) -> bool:
@@ -53,6 +107,8 @@ def _launch_declared(path: str) -> bool:
     两端行为因此一致：Windows 与 Linux 都靠 shebang 判定，Linux 额外接受
     带可执行位的二进制/脚本。
     """
+    if path.lower().endswith(".py") or (os.name == "nt" and path.lower().endswith((".exe", ".bat", ".cmd"))):
+        return True
     if os.name != "nt" and os.access(path, os.X_OK):
         return True
     try:
@@ -67,11 +123,15 @@ def validate_script_dir(path: str, rules: Optional[RuleTemplate] = None) -> List
     errors: List[str] = []
     if not os.path.isdir(path):
         return ["脚本目录不存在: " + path]
-    required = ENTRYPOINTS
-    if rules and rules.required_script_entrypoints:
+    try:
+        required = entries_for(path)
+        legacy = required == ENTRYPOINTS and workflow(path) is None
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return ["script.yaml 无法解析: " + str(exc)]
+    if legacy and rules and rules.required_script_entrypoints:
         required = list(dict.fromkeys(required + list(rules.required_script_entrypoints)))
     for entry in required:
-        p = os.path.join(path, entry)
+        p = entry_file(path, entry)
         if not os.path.isfile(p):
             errors.append("缺少脚本入口: " + entry)
         elif not _launch_declared(p):
@@ -123,3 +183,74 @@ def simulation_to_behavior(device_id: str, sim: Dict):
         wrong_version=bool(sim.get("wrong_version", False)),
         mock_status=sim.get("mock_status", ""),
     )
+
+
+def _parse_ts(v) -> Optional[datetime]:
+    if not v:
+        return None
+    try:
+        d = datetime.fromisoformat(str(v))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def check_frame(raw, rules: Optional[RuleTemplate], entry: str,
+               target_version: str, task_id: str = "", final: bool = False) -> Dict:
+    """校验单个回传帧。返回 {errors: [...], hints: [...]}。"""
+    errors: List[str] = []
+    hints: List[str] = []
+    if not isinstance(raw, dict):
+        return {"errors": ["回传不是 JSON 对象"], "hints": []}
+
+    schema = (rules.script_result_schema if rules else None) or {}
+    required = list(schema.get("required_fields")
+                    or ["task_id", "status", "self_accept_result",
+                        "timestamp", "nonce"])
+    status = str(raw.get("status", "")).strip().upper()
+    if status == "RUNNING" and "self_accept_result" in required:
+        required.remove("self_accept_result")
+    for f in required:
+        if f not in raw:
+            errors.append("缺少字段: %s" % f)
+
+    if task_id and raw.get("task_id") != task_id:
+        errors.append("task_id 与调用不匹配")
+    for field in ("task_id", "nonce", "timestamp", "current_version", "log_ref", "error_code", "stage"):
+        if field in raw and not isinstance(raw[field], str):
+            errors.append(field + " 必须是字符串")
+    sa = raw.get("self_accept_result")
+    if sa is not None and not isinstance(sa, bool) and (
+            not isinstance(sa, dict) or ("passed" in sa and not isinstance(sa["passed"], bool))):
+        errors.append("self_accept_result.passed 必须是布尔值")
+    if final and status == "RUNNING":
+        errors.append("末步需要终态或重试结果")
+    allowed = schema.get("status_enum") or ["RUNNING", "SUCCESS", "FAILED", "RETRYING"]
+    if allowed and status and status not in allowed:
+        errors.append("状态非法: %s（允许 %s）" % (status, allowed))
+    if not status:
+        errors.append("status 为空")
+
+    if not raw.get("nonce"):
+        errors.append("nonce 为空（幂等键缺失，框架无法去重）")
+    ts = _parse_ts(raw.get("timestamp"))
+    if ts is None:
+        errors.append("timestamp 缺失或无法解析: %r" % raw.get("timestamp"))
+
+    if status == "SUCCESS":
+        sa = raw.get("self_accept_result")
+        passed = sa.get("passed") if isinstance(sa, dict) else sa
+        if not passed:
+            hints.append("status=SUCCESS 但自验收未通过 -> "
+                         "框架会判 SELF_ACCEPT_FAILED 并转 WAIT_CONFIRM")
+        cur = raw.get("current_version", "")
+        if cur != target_version:
+            hints.append("status=SUCCESS 但 current_version=%s != 目标 %s -> "
+                         "框架会判 VERSION_MISMATCH" % (cur, target_version))
+    elif status in ("FAILED", "RETRYING") and entry not in TERMINAL_ENTRIES:
+        hints.append("过程入口 %s 返回 %s：框架会立即结束本轮并按该状态推进"
+                     % (entry, status))
+    if entry in TERMINAL_ENTRIES and status == "RUNNING":
+        hints.append("终态入口 self_accept 只返回 RUNNING：任务会一直等到超时")
+
+    return {"errors": errors, "hints": hints}

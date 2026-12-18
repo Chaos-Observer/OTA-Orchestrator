@@ -1,0 +1,27 @@
+protocol_version: "2.0"
+script_set_id: demo-program
+script_version: "1.0.0"
+script_hash: demo-only
+files: {}
+capabilities:
+  probe: demo.py
+  prepare: demo.py
+  execute: demo.py
+  verify: demo.py
+  rollback: demo.py
+  query: demo.py
+  pause: demo.py
+  resume: demo.py
+  cancel: demo.py
+  on_failure: demo.py
+  finalize: demo.py
+workflow:
+  switch: [prepare, execute, verify]
+  rollback: [rollback, verify]
+controls: {query: query, pause: pause, resume: resume, cancel: cancel}
+hooks: {on_failure: on_failure, finalize: finalize}
+policy: {query_interval_sec: 0, max_queries: 10}
+parameter_schema:
+  profile: {type: string, title: 部署环境, scope: instance, default: demo}
+  demo_online: {type: boolean, title: 模拟在线, scope: target}
+parameters: {profile: demo}

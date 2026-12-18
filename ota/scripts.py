@@ -28,6 +28,7 @@ def build_context(run: Run, task_id: str, inst: Instance,
         "run_id": run.run_id,
         "task_id": task_id,
         "device_id": task.device_id if task else "",
+        **({"parameters": task.parameters} if task and task.parameters else {}),
         "run_kind": run.kind,          # switch / rollback：回退单走 handle_rollback
         "attempt": task.attempts if task else 0,
         "last_accepted_ts": task.last_ts if task else "",
@@ -54,6 +55,8 @@ def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
 
     传入 rules 时按元规则模板校验契约；缺字段/非法状态直接拒绝。
     """
+    if not isinstance(raw, dict):
+        raise ValueError("回传必须是 JSON 对象")
     if rules is not None:
         errors = validate_result(raw, rules)
         if errors:
@@ -61,6 +64,9 @@ def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
     sa = raw.get("self_accept_result")
     if isinstance(sa, bool):
         sa = {"passed": sa}
+    if sa is not None and (not isinstance(sa, dict)
+                           or ("passed" in sa and not isinstance(sa["passed"], bool))):
+        raise ValueError("self_accept_result.passed 必须是布尔值")
     # 状态统一大写：脚本回传 "success" 与 "SUCCESS" 语义相同，不应因大小写被拒
     status = str(raw["status"]).strip().upper()
     progress = raw.get("progress", -1)
@@ -74,6 +80,7 @@ def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
         current_version=raw.get("current_version", ""),
         self_accept_result=sa,
         error_code=raw.get("error_code", ""),
+        message=raw["message"][:300] if isinstance(raw.get("message"), str) else "",
         log_ref=raw.get("log_ref", ""),
         timestamp=raw.get("timestamp", ""),
         nonce=raw.get("nonce", ""),
@@ -84,25 +91,11 @@ def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
 
 
 def _resolve_argv(path: str) -> List[str]:
-    """把入口文件解析成可执行命令（两端统一）。
-
-    契约要求入口是**无扩展名**文件（`validate_script_dir` 按入口名直接 isfile），
-    所以框架必须自己判断该怎么起进程：
-
-      1. 同名扩展名变体：`.exe/.cmd/.bat` 直接执行，`.py` 交给当前解释器。
-      2. shebang：`#!/usr/bin/env python3` 这类声明。python 系列一律映射到
-         `sys.executable` —— 否则 Windows 上没有 `python3` 会直接 FileNotFoundError
-         （示例脚本集就是这种写法，实测失败）。
-      3. 批处理内容：首行 `@echo off` / `rem` / `::` 时，Windows 用 `cmd /c`。
-      4. 兜底：有可执行位就直接执行，否则交给当前解释器。
-
-    （审查发现：示例脚本集七个入口都是无扩展名文件，原实现只在 Windows 上做扩展名
-    探测、且 shebang 原样使用 `python3`，导致 Windows 与 Linux 都起不来。）
-    """
-    for ext in (".exe", ".cmd", ".bat", ".py"):
-        cand = path + ext
-        if os.path.isfile(cand):
-            return [sys.executable, cand] if ext == ".py" else [cand]
+    """根据已解析的文件确定启动方式。"""
+    if path.lower().endswith(".py"):
+        return [sys.executable, path]
+    if path.lower().endswith((".exe", ".cmd", ".bat")):
+        return [path]
 
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -143,7 +136,8 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
     任何调用异常（超时、无权限、进程创建失败）都转成合法失败帧，
     不让异常逸出导致任务卡在 RUNNING。
     """
-    path = os.path.join(script_dir, entrypoint)
+    from .script_contract import entry_file
+    path = entry_file(script_dir, entrypoint)
 
     def failure_frame(code, log=""):
         # 失败路径也必须满足回传契约，否则严格契约校验会抛异常、任务卡在 RUNNING
@@ -163,11 +157,13 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
     try:
         proc = subprocess.run(
             argv,
-            input=json.dumps(context, ensure_ascii=False),
-            text=True,
+            input=json.dumps(context),
+            text=True, encoding="utf-8", errors="strict",
             capture_output=True,
             timeout=timeout_sec,
         )
+    except UnicodeError as exc:
+        return failure_frame("INVALID_JSON", str(exc))
     except subprocess.TimeoutExpired as exc:
         return failure_frame("SCRIPT_ERROR:Timeout",
                              "%s 超时 %ss" % (entrypoint, timeout_sec))
