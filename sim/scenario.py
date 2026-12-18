@@ -5,10 +5,8 @@
 不修改 ota/ 包任何代码。
 """
 
-import atexit
 import os
-import shutil
-import tempfile
+from sim import sandbox
 from typing import Dict, List, Optional
 
 from ota import AuditLog, Framework, Rollout, Store
@@ -43,8 +41,7 @@ class SimScenario:
         self.clock.boundary = self.boundary
         self.network = Network(self.clock, self.boundary)
         # 每次运行使用独立临时目录：重复运行同一场景不会复用上一次的锁与切换单
-        self.root = tempfile.mkdtemp(prefix="ota_sim_%s_" % name)
-        atexit.register(shutil.rmtree, self.root, True)
+        self.root = sandbox.directory("ota_sim_%s_" % name)
         self.nodes: List[SimNode] = []
         self.trace: List[dict] = []
         for level in range(1, levels + 1):
@@ -54,6 +51,7 @@ class SimScenario:
                            AuditLog(os.path.join(d, "audit.wal")),
                            node_id="L%d" % level, clock=self.clock,
                            stale_after=stale_after)
+            managed = sandbox.manage(fw)
             node = SimNode("L%d" % level, level, fw, self.network, self.clock)
             if self.nodes:
                 node.set_upper(self.nodes[-1])   # level N -> N-1 -> ... -> 1
@@ -64,7 +62,8 @@ class SimScenario:
         self.started: set = set()
         self.daemon_count = 0
         self._synced = False
-        SimScenario._open.append(self)
+        if not managed:
+            SimScenario._open.append(self)
 
     _open = []
 
