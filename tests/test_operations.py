@@ -144,6 +144,11 @@ class Operations(unittest.TestCase):
         doc["script_ref"]["script_dir"] = str(self.sd)
         source.write_text(yaml.safe_dump(doc), encoding="utf8")
         local = load_instance(str(source))
+        self.assertEqual(local.device_selector.member_snapshot, [])
+        self.assertEqual(local.targets, [])
+        doc["local_execution"] = True
+        source.write_text(yaml.safe_dump(doc), encoding="utf8")
+        local = load_instance(str(source))
         self.assertEqual(local.device_selector.member_snapshot, [local.instance_id + "-local"])
         doc["targets"] = [{"id": "test", "parameters": {"ip": "192.0.2.15"}}]
         source.write_text(yaml.safe_dump(doc), encoding="utf8")

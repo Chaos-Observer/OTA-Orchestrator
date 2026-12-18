@@ -91,7 +91,8 @@ def load_instance(path: str) -> Instance:
     if "targets" in d and d.get("member_snapshot", {}).get("device_ids"):
         raise ConfigError("targets 和 member_snapshot.device_ids 只能选择一种")
     targets = d.get("targets", [])
-    if ("member_snapshot" not in d and "targets" not in d
+    if (d.get("local_execution") is True
+            and "member_snapshot" not in d and "targets" not in d
             and (d["script_ref"].get("program") or d["script_ref"].get("script_dir"))):
         targets = [{"id": d["instance_id"] + "-local"}]
     inst = Instance(
