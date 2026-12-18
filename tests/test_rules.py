@@ -33,6 +33,17 @@ class TestRules(unittest.TestCase):
         self.inst.strategy.concurrency = 0
         self.assertEqual(validate_instance(self.inst, self.tt, self.rules), [])
 
+    def test_template_ranges_are_advisory_but_invalid_limits_are_rejected(self):
+        self.tt.allowed_strategy_range = {"timeout_sec": {"min": 10, "max": 20}}
+        self.inst.strategy.timeout_sec = 100
+        self.assertEqual(validate_instance(self.inst, self.tt, self.rules), [])
+        for field, value in (("timeout_sec", 0), ("retry_count", -1), ("concurrency", True)):
+            with self.subTest(field=field):
+                original = getattr(self.inst.strategy, field)
+                setattr(self.inst.strategy, field, value)
+                self.assertTrue(any(field in e for e in validate_instance(self.inst, self.tt, self.rules)))
+                setattr(self.inst.strategy, field, original)
+
     def test_missing_file(self):
         with self.assertRaises(ConfigError):
             load_instance(os.path.join(CFG, "instances", "not_there.yaml"))

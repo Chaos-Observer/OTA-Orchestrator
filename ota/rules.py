@@ -11,6 +11,7 @@ from typing import Dict, List
 
 import yaml
 
+from .targets import target_index
 from .models import (
     DeviceSelector, Instance, RuleTemplate, ScriptRef, Strategy,
     TargetVersionPtr, TypeTemplate, VersionArchive,
@@ -78,7 +79,23 @@ def load_type_template(path: str) -> TypeTemplate:
 
 def load_instance(path: str) -> Instance:
     d = _load_file(path)
-    return Instance(
+    directory = d.get("script_ref", {}).get("script_dir", "")
+    if isinstance(directory, str) and directory.startswith("@config/"):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+        resolved = os.path.realpath(os.path.join(root, directory[len("@config/"):]))
+        if os.path.commonpath([os.path.realpath(root), resolved]) != os.path.realpath(root):
+            raise ConfigError("程序目录超出配置根目录")
+        d["script_ref"]["script_dir"] = resolved
+    if "targets" in d and (not isinstance(d["targets"], list) or not d["targets"]):
+        raise ConfigError("targets 必须是非空列表")
+    if "targets" in d and d.get("member_snapshot", {}).get("device_ids"):
+        raise ConfigError("targets 和 member_snapshot.device_ids 只能选择一种")
+    targets = d.get("targets", [])
+    if ("member_snapshot" not in d and "targets" not in d
+            and (d["script_ref"].get("program") or d["script_ref"].get("script_dir"))):
+        targets = [{"id": d["instance_id"] + "-local"}]
+    inst = Instance(
+        targets=targets, monitoring=d.get('monitoring', {}),
         instance_id=d["instance_id"],
         device_type=d["device_type"],
         type_id=d["type_id"],
@@ -93,6 +110,11 @@ def load_instance(path: str) -> Instance:
         ),
         rule_version=d.get("rule_version", "1.0.0"),
     )
+    try:
+        target_index(inst)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    return inst
 
 
 def load_archive(path: str) -> VersionArchive:
@@ -108,6 +130,7 @@ def load_archive(path: str) -> VersionArchive:
         security_version=d.get("security_version", 0),
         published_at=d.get("published_at", ""),
         signature=d.get("signature"),
+        release_notes=str(d.get("release_notes") or ""),
     )
 
 
@@ -155,27 +178,27 @@ def validate_instance(inst: Instance, tt: TypeTemplate, rules: RuleTemplate,
     （现场事实不迁移），此时不应因"缺少成员快照"而拒绝整包。
     """
     errors: List[str] = []
+    from .program import validate_overrides
+    try:
+        from .monitoring import policy
+        policy(inst)
+        validate_overrides(inst.script_ref.program)
+        if not target_index(inst) and inst.targets:
+            errors.append("没有启用且未排除的执行目标")
+    except ValueError as exc:
+        errors.append(str(exc))
     if inst.rule_version != rules.rule_version:
         errors.append("实例记录规则版本与元规则模板不一致: %s vs %s" %
                       (inst.rule_version, rules.rule_version))
     if inst.type_id != tt.type_id:
         errors.append("实例类型与类型模板不一致: %s vs %s" %
                       (inst.type_id, tt.type_id))
-    rng = tt.allowed_strategy_range
-    s = inst.strategy
-    for field, value in [("timeout_sec", s.timeout_sec),
-                         ("retry_count", s.retry_count),
-                         ("concurrency", s.concurrency)]:
-        bounds = rng.get(field, {})
-        if bounds:
-            lo, hi = bounds.get("min"), bounds.get("max")
-            # concurrency=0 表示全并发，是合法值，校验时不得因 min>0 拒绝
-            if field == "concurrency" and value == 0:
-                continue
-            if lo is not None and value < lo:
-                errors.append("策略 %s=%s 低于下限 %s" % (field, value, lo))
-            if hi is not None and value > hi:
-                errors.append("策略 %s=%s 高于上限 %s" % (field, value, hi))
+    # Template ranges are authoring recommendations. Instance values only
+    # need to satisfy the scheduler's own invariants.
+    for field, minimum in (("timeout_sec", 1), ("retry_count", 0), ("concurrency", 0)):
+        value = getattr(inst.strategy, field)
+        if type(value) is not int or value < minimum:
+            errors.append("策略 %s 需要不小于 %d 的整数" % (field, minimum))
     if require_members and not inst.device_selector.member_snapshot:
         errors.append("实例设备清单缺少成员快照")
     return errors
