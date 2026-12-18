@@ -84,6 +84,7 @@ class VersionArchive:
     security_version: int = 0
     published_at: str = ""
     signature: Optional[Dict] = None  # 可选增强
+    release_notes: str = ""
 
 
 @dataclass
@@ -113,11 +114,12 @@ class ScriptRef:
     script_hash: str
     source: str = "ops_maintained"  # 运维独立维护，不经档上传接口
     script_dir: str = ""            # 执行器定位脚本目录（相对项目根或绝对路径）
+    program: Dict = field(default_factory=dict)
 
 
 @dataclass
 class Strategy:
-    """实例策略 - 参数受类型模板 allowed_strategy_range 约束。"""
+    """实例策略，类型模板的 allowed_strategy_range 提供参考范围。"""
     timeout_sec: int = 60
     retry_count: int = 1
     concurrency: int = 0  # 0 = 全并发
@@ -148,6 +150,8 @@ class Instance:
     device_selector: DeviceSelector
     rule_version: str = "1.0.0"  # 创建时遵循的规则版本
     locked_by: Optional[str] = None  # 执行期锁定：持有锁的切换单 ID
+    targets: List[Dict] = field(default_factory=list)
+    monitoring: Dict = field(default_factory=dict)
 
 
 @dataclass
@@ -165,10 +169,14 @@ class DeviceTask:
     error_code: str = ""
     log_ref: str = ""
     confirmed: bool = False
+    message: str = ""
     last_ts: str = ""        # v1.1：最近一次被接受的回传时间戳，旧帧拒收
     updated_at: float = 0.0  # v1.1：框架时钟（epoch 秒），用于超时判定
     claimed_by: str = ""     # v1.3：执行器租约持有者
     lease_until: float = 0.0  # 租约到期时间（框架时钟）
+    execution: Dict = field(default_factory=dict)
+    parameters: Dict = field(default_factory=dict)
+    resources: List[str] = field(default_factory=list)
     stage: str = ""
     progress: int = -1
 
@@ -180,6 +188,16 @@ class Rollout:
     canary_count: int = 0
     batch_size: int = 0
     abort_threshold: float = 1.0
+
+    def validate(self):
+        if self.mode not in ("all", "staged", "canary"):
+            raise ValueError("不支持的灰度模式，请使用 all、staged 或 canary")
+        for name in ("batch_size", "canary_count"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(name + " 必须是非负整数")
+        if type(self.abort_threshold) not in (int, float) or not 0 <= self.abort_threshold <= 1:
+            raise ValueError("abort_threshold 必须是 0 到 1 之间的数值")
 
 
 @dataclass
@@ -205,6 +223,7 @@ class Run:
     approver: str = ""
     approval_level: int = 0
     waves_done: int = 0      # v1.1：已完成并通过评估的灰度波次数
+    program_snapshot: Dict = field(default_factory=dict)
 
 
 @dataclass
@@ -221,6 +240,7 @@ class ScriptResult:
     stage: str = ""  # 可选增强：fetch/verify/apply/reboot/accept
     progress: int = -1  # 可选增强：0-100
     verification_result: str = "hash:ok"  # 可选增强：验签结果
+    message: str = ""
 
 
 @dataclass

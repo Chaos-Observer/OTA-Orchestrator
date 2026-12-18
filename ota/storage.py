@@ -35,7 +35,7 @@ class Store:
         self._init_schema()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, read_only=False):
         """跨进程写事务：BEGIN IMMEDIATE 获取 RESERVED 锁，串行化读-改-写。
 
         解决多执行器共享同一 db 时 load_run → 修改 → save_run 整单覆盖导致
@@ -47,7 +47,7 @@ class Store:
             if self._in_tx:      # 嵌套：复用外层事务
                 yield
                 return
-            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             self._in_tx = True
             try:
                 yield
@@ -76,6 +76,23 @@ class Store:
                 instance_id TEXT PRIMARY KEY,
                 data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS device_status (
+                instance_id TEXT NOT NULL, device_id TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(instance_id,device_id)
+            );
+            CREATE TABLE IF NOT EXISTS field_holds (
+                task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, device_id TEXT NOT NULL,
+                resources TEXT NOT NULL, operation_id TEXT NOT NULL, created_at REAL NOT NULL,
+                token TEXT NOT NULL DEFAULT '', until_ts REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS held_device ON field_holds(device_id);
+            CREATE TABLE IF NOT EXISTS probe_leases (
+                token TEXT PRIMARY KEY, instance_id TEXT NOT NULL, device_id TEXT UNIQUE NOT NULL,
+                resources TEXT NOT NULL, expires REAL NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS clear_device_status AFTER DELETE ON instances
+            BEGIN DELETE FROM device_status WHERE instance_id=OLD.instance_id;
+            END;
             CREATE TABLE IF NOT EXISTS archives (
                 version_set_id TEXT NOT NULL,
                 version TEXT NOT NULL,
@@ -101,6 +118,34 @@ class Store:
                 data TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
+            CREATE TABLE IF NOT EXISTS child_catalog (
+                node TEXT PRIMARY KEY, data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS node_identity (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), node TEXT NOT NULL, level INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS daemon_heartbeat (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), owner TEXT NOT NULL,
+                observed REAL NOT NULL, interval_sec REAL NOT NULL,
+                executor INTEGER NOT NULL, status TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_pending (
+                parent TEXT PRIMARY KEY, seq INTEGER NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS unmatched_receipts (
+                child TEXT NOT NULL, id TEXT NOT NULL, observed REAL NOT NULL,
+                reason TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(child,id)
+            );
+            CREATE TABLE IF NOT EXISTS campaigns (
+                id TEXT PRIMARY KEY, source TEXT NOT NULL, child TEXT NOT NULL,
+                dirty INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cascade_seq (
+                node_id TEXT PRIMARY KEY, seq INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cascade_heads (
+                instance_id TEXT PRIMARY KEY, run_id TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS child_views (
                 node_id TEXT PRIMARY KEY,
                 level INTEGER NOT NULL,
@@ -114,9 +159,16 @@ class Store:
             self._migrate_task_lease()
 
     def _migrate_child_views(self) -> None:
-        """v1.0 旧库升级：child_views 增加 last_seen/stale 列。"""
-        with self._lock:
+        """Upgrade legacy heartbeats and seed the latest local run per instance once."""
+        with self.transaction():
             cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(child_views)")}
+            if "report" not in cols:
+                self.conn.execute("ALTER TABLE child_views ADD COLUMN report TEXT")
+                for row in self.conn.execute("SELECT data FROM runs ORDER BY run_id DESC").fetchall():
+                    old = json.loads(row["data"])
+                    self.conn.execute("INSERT OR IGNORE INTO cascade_heads VALUES(?,?)",
+                                      (old["instance_id"], old["run_id"]))
+                self._commit()
             if "last_seen" not in cols:
                 self.conn.execute("ALTER TABLE child_views ADD COLUMN last_seen REAL NOT NULL DEFAULT 0")
             if "stale" not in cols:
@@ -168,7 +220,10 @@ class Store:
         锁定语义不在这里判 —— 锁是业务规则，放在 Framework/Web 层，存储层只
         管一行数据。这样别的调用方（迁移包导入、清理工具）也能复用。
         """
-        with self._lock:
+        with self.transaction():
+            if self.has_hold(instance_id):
+                raise ValueError("存在待核实的现场操作")
+            self.conn.execute("DELETE FROM cascade_heads WHERE instance_id=?", (instance_id,))
             cur = self.conn.execute(
                 "DELETE FROM instances WHERE instance_id=?", (instance_id,))
             self._commit()
@@ -221,7 +276,7 @@ class Store:
             if not row:
                 return None
             task_rows = self.conn.execute(
-                "SELECT data FROM tasks WHERE run_id=? ORDER BY task_id", (run_id,)).fetchall()
+                "SELECT data FROM tasks WHERE run_id=? ORDER BY length(task_id),task_id", (run_id,)).fetchall()
         run = self._load_data(row, Run)
         run.tasks = [self._load_data(r, DeviceTask) for r in task_rows]
         return run
@@ -232,7 +287,7 @@ class Store:
             run_rows = self.conn.execute(
                 "SELECT data FROM runs ORDER BY run_id").fetchall()
             task_rows = self.conn.execute(
-                "SELECT run_id, data FROM tasks ORDER BY task_id").fetchall()
+                "SELECT run_id, data FROM tasks ORDER BY length(task_id),task_id").fetchall()
         tasks: Dict[str, List[DeviceTask]] = {}
         for r in task_rows:
             tasks.setdefault(r["run_id"], []).append(self._load_data(r, DeviceTask))
@@ -250,6 +305,40 @@ class Store:
                 "SELECT data FROM archives ORDER BY version_set_id, version").fetchall()
         return [self._load_data(r, VersionArchive) for r in rows]
 
+    def busy_resources(self, now):
+        """Resource ownership lasts through async waits, pauses and retry gaps."""
+        with self.transaction():
+            rows = self.conn.execute(
+                """SELECT task_id, data FROM tasks WHERE state IN ('RUNNING','RETRYING')
+                   OR (state='PENDING' AND claimed_by<>'' AND lease_until>?)""", (now,))
+            used = {key: row["task_id"] for row in rows
+                    for key in json.loads(row["data"]).get("resources", [])}
+            for token, keys in self.conn.execute(
+                    "SELECT token,resources FROM probe_leases WHERE expires>?", (now,)):
+                used.update(dict.fromkeys(json.loads(keys), token))
+            for task_id, keys in self.conn.execute("SELECT task_id,resources FROM field_holds"):
+                used.update(dict.fromkeys(json.loads(keys), task_id))
+            return used
+
+    def holds(self):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT task_id,run_id,device_id,operation_id,resources,created_at "
+                "FROM field_holds ORDER BY created_at").fetchall()
+        return [dict(dict(r), resources=json.loads(r["resources"])) for r in rows]
+
+    def has_hold(self, iid):
+        with self._lock:
+            for rid, in self.conn.execute("SELECT DISTINCT run_id FROM field_holds"):
+                if self.load_run(rid).instance_id == iid:
+                    return True
+        return False
+
+    def probing(self, device_id, now):
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM probe_leases WHERE device_id=? AND expires>?",
+                                     (device_id, now)).fetchone() is not None
+
     def task_by_id(self, task_id: str) -> Optional[tuple]:
         """返回 (run_id, DeviceTask)，用于脚本回传时定位。"""
         with self._lock:
@@ -260,13 +349,35 @@ class Store:
         return row["run_id"], self._load_data(row, DeviceTask)
 
     # ---- 级联子视图（v1.1：按子节点 ID 持久化，同层多台互不覆盖） ----
+    def next_report_sequence(self, node_id):
+        with self.transaction():
+            self.conn.execute("INSERT INTO cascade_seq VALUES(?,1) ON CONFLICT(node_id) "
+                              "DO UPDATE SET seq=seq+1", (node_id,))
+            return self.conn.execute("SELECT seq FROM cascade_seq WHERE node_id=?", (node_id,)).fetchone()[0]
+
+    def latest_run_id(self, instance_id):
+        with self._lock:
+            row = self.conn.execute("SELECT run_id FROM cascade_heads WHERE instance_id=?",
+                                    (instance_id,)).fetchone()
+            return row[0] if row else None
+
+    def cascade_heads(self):
+        with self._lock:
+            return [r[0] for r in self.conn.execute("SELECT run_id FROM cascade_heads ORDER BY instance_id")]
+
+    def set_cascade_head(self, run):
+        with self._lock:
+            self.conn.execute("INSERT OR REPLACE INTO cascade_heads VALUES(?,?)",
+                              (run.instance_id, run.run_id))
+            self._commit()
+
     def save_child_view(self, node_id: str, level: int, status: str,
-                        last_seen: float = 0.0, stale: int = 0) -> None:
+                        last_seen: float = 0.0, stale: int = 0, report=None) -> None:
         with self._lock:
             self.conn.execute(
                 """INSERT OR REPLACE INTO child_views
-                   (node_id, level, status, last_seen, stale) VALUES(?, ?, ?, ?, ?)""",
-                (node_id, level, status, last_seen, stale))
+                   (node_id, level, status, last_seen, stale, report) VALUES(?, ?, ?, ?, ?, ?)""",
+                (node_id, level, status, last_seen, stale, json.dumps(report) if report else None))
             self._commit()
 
     def load_child_views(self) -> Dict[str, str]:
@@ -279,10 +390,11 @@ class Store:
         """v1.2：含心跳时间与过期标记，供过期扫描使用。"""
         with self._lock:
             rows = self.conn.execute(
-                "SELECT node_id, level, status, last_seen, stale FROM child_views").fetchall()
+                "SELECT node_id, level, status, last_seen, stale, report FROM child_views").fetchall()
         return {r["node_id"]: {
             "level": r["level"], "status": r["status"],
             "last_seen": r["last_seen"], "stale": bool(r["stale"]),
+            **({"report": json.loads(r["report"])} if r["report"] else {}),
         } for r in rows}
 
     def mark_child_stale(self, node_id: str, stale: bool = True) -> None:
