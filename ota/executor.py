@@ -6,11 +6,16 @@
 """
 
 import uuid
+import yaml
+
+from .script_contract import check_frame, validate_script_dir, workflow
 from typing import Callable, Dict, List, Optional
 
 from .models import (Instance, Run, RuleTemplate, ScriptResult, TaskState,
                      TypeTemplate, VersionArchive)
 from .plugin import PluginRegistry
+from .operations import Operation, due
+from .program import resolve
 from .scripts import build_context, invoke_script, parse_result
 from .engine import Framework, monotonic_ts
 
@@ -102,7 +107,7 @@ class Executor:
         逸出，任务停在 PENDING/RUNNING 直到 tick 判超时。
         """
         try:
-            raw = self.runner.run(script_dir, entry, dict(ctx), timeout)
+            raw = self.runner.run(script_dir, entry, dict(ctx, last_accepted_ts=last_ts), timeout)
         except Exception as exc:
             return self._failed_frame(tid, "SCRIPT_ERROR:" + type(exc).__name__,
                                       {"log_ref": ("%s: %s" % (entry, exc))[:300]},
@@ -110,6 +115,8 @@ class Executor:
         if not isinstance(raw, dict):
             return self._failed_frame(tid, "INVALID_RESULT", {
                 "log_ref": "%s 返回非对象: %s" % (entry, type(raw).__name__)}, last_ts)
+        if raw.get("task_id", tid) != tid:
+            return self._failed_frame(tid, "INVALID_RESULT", {"log_ref": "task_id 不匹配"}, last_ts)
         return raw
 
     def _latest_ts(self, run_id: str, tid: str) -> str:
@@ -147,19 +154,55 @@ class Executor:
                 continue
             archive = self.fw.store.load_archive(
                 inst.target_version_ptr.version_set, run.target_version)
-            for tid in self.fw.dispatchable(run.run_id):
-                if not self.fw.claim_task(run.run_id, tid, self.owner, self.lease_ttl_sec):
+            ready = self.fw.dispatchable(run.run_id)
+            polling = [t.task_id for t in run.tasks if due(t, self.fw.clock())]
+            for tid in polling + ready:
+                owner = self.owner + "-" + uuid.uuid4().hex
+                if not self.fw.claim_task(run.run_id, tid, owner, self.lease_ttl_sec,
+                                          polling=tid in polling):
                     continue
                 try:
-                    rec = self._execute_one(run, inst, archive, tid)
+                    fresh = self.fw.get_run(run.run_id)
+                    if tid in polling and not due(self.fw._task(fresh, tid), self.fw.clock()):
+                        continue
+                    rec = self._execute_one(fresh, inst, archive, tid, owner)
                 finally:
-                    self.fw.release_task(run.run_id, tid, self.owner)
+                    self.fw.release_task(run.run_id, tid, owner)
                 self.executed.append(rec)
                 out.append(rec)
         return out
 
+    def _program(self, run, tid, directory, ctx, timeout, config):
+        flows, parameters = config
+        sequence = flows.get(run.kind)
+        if not sequence:
+            raise ValueError("脚本集未声明流程: " + run.kind)
+        errors = validate_script_dir(directory, self.rules)
+        if errors:
+            raise ValueError(" / ".join(errors))
+        self.fw.begin_program(run.run_id, tid)
+        for index, entry in enumerate(sequence, 1):
+            last = self._latest_ts(run.run_id, tid)
+            frame = self._invoke(directory, entry, dict(ctx, entrypoint=entry, step=index,
+                                                       parameters={**parameters, **ctx.get("parameters", {})}), timeout, tid, last)
+            final = index == len(sequence)
+            check = check_frame(frame, self.rules, entry, run.target_version, tid, final)
+            if check["errors"]:
+                raise ValueError(" / ".join(check["errors"]))
+            result = parse_result(frame, self.rules)
+            result.stage = result.stage or entry
+            if not final and result.status == "SUCCESS":
+                result.status = "RUNNING"
+            ok, msg = self.fw.handle_result(run.run_id, result)
+            if not ok:
+                raise ValueError(msg)
+            if final or result.status in ("FAILED", "RETRYING"):
+                task = next(t for t in self.fw.get_run(run.run_id).tasks if t.task_id == tid)
+                return dict(task_id=tid, result=task.state.value, accepted=ok, status=result.status,
+                            final_state=task.state.value, error_code=task.error_code)
+
     def _execute_one(self, run: Run, inst: Instance,
-                     archive: Optional[VersionArchive], tid: str) -> dict:
+                     archive: Optional[VersionArchive], tid: str, owner: str = "") -> dict:
         script_dir = inst.script_ref.script_dir or self.script_dir
         timeout = inst.strategy.timeout_sec
         manifest = {
@@ -170,6 +213,8 @@ class Executor:
             "device_scope": [t.device_id for t in run.tasks if t.task_id == tid],
         }
         ctx = build_context(run, tid, inst, archive, manifest)
+        if self.fw.workspace:
+            ctx["runtime"] = self.fw.workspace.runtime(run, tid, inst, script_dir)
         plugin = self.plugins.for_type(inst.type_id) if self.plugins else None
 
         # 0) 版本档缺失（可能被 GC 回收）：编排层直接判失败，不让脚本空跑
@@ -178,6 +223,30 @@ class Executor:
                               log_ref="版本档未发布或已被回收: %s@%s" % (
                                   inst.target_version_ptr.version_set, run.target_version))
             return {"task_id": tid, "result": "FAILED", "error_code": "ARCHIVE_NOT_FOUND"}
+
+        if script_dir or run.program_snapshot or inst.script_ref.program:
+            try:
+                if not run.program_snapshot:
+                    snapshot = resolve(script_dir, inst.script_ref.program)
+                    if snapshot:
+                        from .parameters import effective
+                        for target in run.tasks:
+                            effective(snapshot, target.parameters, target.device_id)
+                        with self.fw._atomic():
+                            run = self.fw.get_run(run.run_id)
+                            if not run.program_snapshot:
+                                run.program_snapshot = snapshot
+                                self.fw.store.save_run(run)
+                if run.program_snapshot:
+                    if run.kind not in run.program_snapshot["workflow"]:
+                        raise ValueError("未启用流程 " + run.kind)
+                    return Operation(self, run, tid, script_dir, ctx, timeout, owner).run()
+                config = workflow(script_dir)
+                if config:
+                    return self._program(run, tid, script_dir, ctx, timeout, config)
+            except (ValueError, OSError, yaml.YAMLError) as exc:
+                self.fw.fail_task(run.run_id, tid, "INVALID_RESULT", log_ref=str(exc)[:500])
+                return dict(task_id=tid, result="FAILED", error_code="INVALID_RESULT")
 
         # 1) precheck：脚本读硬件型号并回传；插件可覆盖探测结果。
         #    重试任务的前置校验已通过，框架直接恢复为 RUNNING，不再重复探测。

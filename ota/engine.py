@@ -28,6 +28,7 @@ from .errors import classify
 from .semver import parse_ver as _parse_ver
 from .notifier import AuditNotifier, Notifier
 from .version_set import VersionSetService
+from .targets import target_index
 from .models import (
     AuditEvent, DeviceTask, Instance, Rollout, Run, RunStatus,
     ScriptResult, TaskState, VersionArchive,
@@ -96,6 +97,7 @@ class Framework:
                  node_id: str = "", clock: Callable[[], float] = time.time,
                  stale_after: float = 0.0,
                  notifier: Optional[Notifier] = None):
+        self.workspace = None
         self.level = level
         self.store = store
         self.audit = audit
@@ -108,6 +110,12 @@ class Framework:
         self.versions = VersionSetService(store)   # v1.3：版本集六项能力
         self.notifier = notifier or AuditNotifier()
         self._pending_notifications: List[Dict] = []   # 事务提交后再发送
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
 
     def close(self) -> None:
         """释放框架占用的资源（幂等）。
@@ -156,6 +164,10 @@ class Framework:
 
     def _register_instance_in_tx(self, inst: Instance) -> None:
         old = self.store.load_instance(inst.instance_id)
+        if old and self.store.has_hold(inst.instance_id) and (
+                inst.targets != old.targets or inst.script_ref != old.script_ref or
+                inst.device_selector != old.device_selector):
+            raise ValueError("存在待核实的现场操作，不能更换程序或目标")
         if old is not None and old.locked_by is not None:
             self._audit("instance_update_rejected", "operator", {
                 "instance_id": inst.instance_id, "locked_by": old.locked_by})
@@ -163,6 +175,12 @@ class Framework:
         if old is not None:
             # 目标版本指针只能由切换单推进，不能由配置文件覆盖
             inst.target_version_ptr = old.target_version_ptr
+        from .monitoring import policy
+        policy(inst)
+        target_index(inst)
+        if old and (old.targets != inst.targets or old.script_ref != inst.script_ref or
+                    old.device_selector.member_snapshot != inst.device_selector.member_snapshot):
+            self.store.conn.execute("DELETE FROM device_status WHERE instance_id=?", (inst.instance_id,))
         inst.locked_by = None
         self.store.save_instance(inst)
         self._audit("instance_registered" if old else "instance_created", "operator",
@@ -190,7 +208,7 @@ class Framework:
     def create_run(self, instance_id: str, operator: str,
                    target_version: str, target_hash: str = "",
                    rollout: Optional[Rollout] = None,
-                   kind: str = "switch", rollback_of: str = "") -> Run:
+                   kind: str = "switch", rollback_of: str = "", *, preview_fingerprint=None) -> Run:
         """创建切换单并锁定实例配置。
 
         建单前置校验（v1.1）：
@@ -204,6 +222,10 @@ class Framework:
         后到者会在 BEGIN IMMEDIATE 之后看到已锁定的实例并被拒绝。
         """
         with self._atomic():
+            if preview_fingerprint is not None:
+                plan = self.preview_run(instance_id, target_version, rollout)
+                if plan["fingerprint"] != preview_fingerprint:
+                    raise ValueError("设备、策略或状态发生变化，请重新预览")
             return self._create_run_in_tx(instance_id, operator, target_version,
                                            target_hash, rollout, kind, rollback_of)
 
@@ -211,10 +233,12 @@ class Framework:
                           target_version: str, target_hash: str = "",
                           rollout: Optional[Rollout] = None,
                           kind: str = "switch", rollback_of: str = "",
-                          from_version_override: str = "") -> Run:
+                          from_version_override: str = "", *, preview=False) -> Run:
         inst = self.store.load_instance(instance_id)
         if inst is None:
             raise ValueError("实例不存在: " + instance_id)
+        if self.store.has_hold(instance_id):
+            raise ValueError("存在未核实的现场操作，请先处置")
         if inst.locked_by is not None:
             raise ValueError("实例配置已锁定，在途切换单: " + inst.locked_by)
 
@@ -242,9 +266,22 @@ class Framework:
             raise ValueError("策略禁止降级: %s -> %s（allow_downgrade=false，回退请走 rollback）"
                              % (from_version, target_version))
 
-        members = list(inst.device_selector.member_snapshot)
-        excluded = set(inst.device_selector.exclude_device_ids)
-        members = [d for d in members if d not in excluded]
+        targets = target_index(inst)
+        if rollback_of:
+            original = self.store.load_run(rollback_of)
+            if (not original or original.instance_id != instance_id
+                    or self.store.latest_run_id(instance_id) != rollback_of):
+                raise ValueError("仅可回退实例的最新切换单，请核对当前版本")
+            if (kind != "rollback" or not original.closed
+                    or original.status not in (RunStatus.DEGRADED, RunStatus.ABORTED)
+                    or original.from_version != target_version):
+                raise ValueError("回退请求与原切换单不匹配")
+            previous = {t.device_id: (t.parameters, t.resources) for t in original.tasks}
+            current = {key: (row.get("parameters", {}), row.get("resources", []))
+                       for key, row in targets.items()}
+            if previous != current:
+                raise ValueError("回退目标或寻址参数已变更，请核实原切换单")
+        members = list(targets)
         if not members:
             raise ValueError("实例设备清单为空，拒绝建单: " + instance_id)
         busy = self._busy_devices()
@@ -253,8 +290,24 @@ class Framework:
             raise ValueError("设备已属于未关闭切换单: " +
                              ", ".join("%s@%s" % (d, busy[d]) for d in clash))
 
+        if rollout is None:
+            rollout = Rollout(mode=inst.strategy.default_rollout_mode)
+        if not isinstance(rollout, Rollout):
+            raise ValueError("灰度策略必须为 Rollout")
+        rollout.validate()
         seq = len(self.store.list_runs()) + 1
+        snapshot = {}
+        if inst.script_ref.script_dir:
+            from .program import resolve
+            snapshot = resolve(inst.script_ref.script_dir, inst.script_ref.program) or {}
+            if snapshot:
+                from .parameters import effective
+                for key, row in targets.items():
+                    effective(snapshot, row.get("parameters", {}), key)
+            if snapshot and kind not in snapshot["workflow"]:
+                raise ValueError("当前配置未提供流程: " + kind)
         run = Run(
+            program_snapshot=snapshot,
             run_id="RUN-%s-%04d" % (datetime.now().strftime("%Y%m%d%H%M%S"), seq),
             instance_id=instance_id,
             operator=operator,
@@ -263,7 +316,7 @@ class Framework:
             target_version=target_version,
             target_hash=target_hash,
             created_at=_now(),
-            rollout=rollout or Rollout(mode=inst.strategy.default_rollout_mode),
+            rollout=rollout,
             kind=kind,
             rollback_of=rollback_of,
             approval_state="PENDING" if inst.strategy.require_approval else "APPROVED",
@@ -274,14 +327,19 @@ class Framework:
             run.tasks.append(DeviceTask(
                 task_id=run.run_id + "-T" + str(i),
                 device_id=device_id,
+                parameters=targets[device_id].get("parameters", {}),
+                resources=targets[device_id].get("resources", []),
                 max_retry=inst.strategy.retry_count,
                 updated_at=now,
             ))
         self._refresh_summary(run)
 
+        if preview:
+            return run
         inst.locked_by = run.run_id
         self.store.save_instance(inst)
         self.store.save_run(run)
+        self.store.set_cascade_head(run)
         self._audit("run_created", operator, {
             "run_id": run.run_id, "instance_id": instance_id, "kind": kind,
             "from_version": from_version, "target_version": target_version,
@@ -292,9 +350,31 @@ class Framework:
                     {"instance_id": instance_id, "run_id": run.run_id})
         return run
 
+    def preview_run(self, instance_id, version, rollout=None):
+        """Use the same admission rules as a real run without locks, audit or execution."""
+        from .monitoring import inventory
+        with self.store.transaction(read_only=True):
+            run = self._create_run_in_tx(instance_id, "preview", version, rollout=rollout, preview=True)
+            rows = {r["device_id"]: r for r in inventory(self, instance_id) if r["enabled"]}
+            waves = self.waves(run)
+            strategy = self.store.load_instance(instance_id).strategy
+            import hashlib
+            import json
+            from dataclasses import asdict
+            content = [asdict(self.store.load_instance(instance_id)), run.target_hash,
+                       run.program_snapshot, asdict(run.rollout),
+                       [(r["device_id"], r["activity"], r.get("upgrade_allowed")) for r in rows.values()]]
+            fingerprint = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+            return dict(fingerprint=fingerprint, target_hash=run.target_hash, current=run.from_version,
+                        approval=strategy.require_approval, concurrency=strategy.concurrency,
+                        waves=[len(w) for w in waves],
+                        targets=[dict(device=t.device_id, activity=rows[t.device_id]["activity"],
+                                      allowed=rows[t.device_id].get("upgrade_allowed"))
+                                 for t in run.tasks])
+
     def _busy_devices(self) -> Dict[str, str]:
         """未关闭切换单中尚未终态的设备 -> run_id。"""
-        busy: Dict[str, str] = {}
+        busy = {r["device_id"]: r["run_id"] for r in self.store.holds()}
         for r in self.store.list_runs():
             if r.closed:
                 continue
@@ -349,7 +429,20 @@ class Framework:
         # 重试任务继续占用自己的槽位，优先恢复；其余预算才给新的 PENDING 任务。
         # （审查发现：RETRYING 永不被调度，retry_count 在生产执行器路径下失效。）
         retry = [t.task_id for t in in_wave if t.state == TaskState.RETRYING]
-        pending = [t.task_id for t in in_wave if t.state == TaskState.PENDING]
+        pending = []
+        now = self.clock()
+        busy = self.store.busy_resources(now) if any(t.resources for t in in_wave) else {}
+        # Include pending claims first so a live lease cannot lose its slot to a
+        # previously blocked sibling when another run releases a resource.
+        for t in sorted(in_wave, key=lambda item: not bool(item.claimed_by and item.lease_until > now)):
+            if t.state != TaskState.PENDING:
+                continue
+            if self.store.probing(t.device_id, now):
+                continue
+            if any(busy.get(key, t.task_id) != t.task_id for key in t.resources):
+                continue
+            pending.append(t.task_id)
+            busy.update(dict.fromkeys(t.resources, t.task_id))
         if limit > 0:
             occupied = sum(1 for t in run.tasks if t.state == TaskState.RUNNING) + len(retry)
             pending = pending[:max(0, limit - occupied)]
@@ -365,6 +458,19 @@ class Framework:
         """
         with self._atomic():
             return self._precheck_in_tx(run_id, task_id, hw_model, allowed_models)
+
+    def begin_program(self, run_id: str, task_id: str) -> None:
+        """配置流程只检查调度资格，设备适用性由外部程序判断。"""
+        with self._atomic():
+            run = self.store.load_run(run_id)
+            if not run or task_id not in self.dispatchable(run_id):
+                raise ValueError("任务当前不可调度: " + task_id)
+            task = self._task(run, task_id)
+            task.precheck_passed = True
+            task.state = TaskState.RUNNING
+            task.updated_at = self.clock()
+            self._audit("program_started", "framework", {"run_id": run_id, "task_id": task_id})
+            self._after_change(run)
 
     def _precheck_in_tx(self, run_id: str, task_id: str, hw_model: str,
                         allowed_models: List[str]) -> bool:
@@ -422,6 +528,9 @@ class Framework:
           FAILED   转 WAIT_CONFIRM
         """
         with self._atomic():
+            run = self.store.load_run(run_id)
+            if run and run.program_snapshot:
+                return False, "协议 2.0 使用带操作编号的程序回传，请通过执行器查询"
             return self._handle_result_in_tx(run_id, result)
 
     def _handle_result_in_tx(self, run_id: str, result: ScriptResult) -> Tuple[bool, str]:
@@ -459,6 +568,7 @@ class Framework:
             return False, "未知状态: " + result.status
 
         task.last_nonce = key
+        task.message = result.message[:300] if result.status in ("FAILED", "RETRYING") else ""
         if result.timestamp:
             task.last_ts = result.timestamp
         task.updated_at = self.clock()
@@ -517,6 +627,9 @@ class Framework:
 
     def _to_wait_confirm(self, run: Run, task: DeviceTask, reason: str) -> None:
         task.state = TaskState.WAIT_CONFIRM
+        if task.execution.get("uncertain"):
+            from .recovery import hold
+            hold(self, run, task)
         self._audit("wait_confirm", "framework", {
             "run_id": run.run_id, "task_id": task.task_id, "reason": reason})
         self._audit("alert_raised", "framework", {
@@ -567,6 +680,9 @@ class Framework:
                 limit = inst.strategy.timeout_sec if inst else 60
                 changed = False
                 for t in run.tasks:
+                    if t.execution and t.state in TaskState.active():
+                        # 程序进程可能已提交现场操作，恢复路径只允许查询。
+                        continue
                     if t.state in TaskState.active() and now - t.updated_at > limit:
                         self._audit("task_timeout", "framework", {
                             "task_id": t.task_id, "idle_sec": round(now - t.updated_at, 1),
@@ -590,7 +706,8 @@ class Framework:
         # 必须在 save_run 之后：自动回退要建新单，而建单会做设备互斥检查。
         # 若在关闭状态落库之前调用，新单会撞上"D2 仍属于未关闭单"——即
         # 被退的那张单自己。实测撞过这个坑。
-        self._maybe_auto_rollback(run)
+        if not any(t.execution.get("uncertain") for t in run.tasks):
+            self._maybe_auto_rollback(run)
 
     def _evaluate_waves(self, run: Run) -> None:
         """当前波次全部终态时评估失败率；超阈值中止，未启动任务转 CANCELLED。
@@ -620,7 +737,15 @@ class Framework:
     def _abort(self, run: Run, reason: str) -> None:
         cancelled = 0
         for t in run.tasks:
-            if t.state == TaskState.PENDING:
+            if t.execution and t.state == TaskState.RUNNING:
+                s = t.execution
+                s.pop("request", None)
+                if s["phase"] in ("waiting", "paused", "calling"):
+                    if "cancel" in run.program_snapshot["auxiliary"]:
+                        s["request"] = "cancel"
+                    elif s["phase"] == "paused":
+                        s["request"] = "query"
+            if t.state == TaskState.PENDING or (t.execution and t.state == TaskState.RETRYING):
                 t.state = TaskState.CANCELLED
                 cancelled += 1
         run.status = RunStatus.ABORTED
@@ -706,6 +831,12 @@ class Framework:
 
         回退单自身失败不再回退（kind == rollback 直接返回），否则会无限递归。
         """
+        if run.program_snapshot:
+            if "rollback" not in run.program_snapshot["workflow"]:
+                return
+            # A rollback covers the whole instance, including explicitly stopped devices.
+            if any(t.state in (TaskState.CANCELLED, TaskState.REJECTED) for t in run.tasks):
+                return
         if not run.closed or run.status != RunStatus.DEGRADED:
             return          # 只处理"已关闭且部分失败"的单
         inst = self.store.load_instance(run.instance_id)
@@ -765,6 +896,8 @@ class Framework:
             run = self.store.load_run(run_id)
             if run is None:
                 return None
+            if run.program_snapshot and "rollback" not in run.program_snapshot["workflow"]:
+                raise ValueError("当前程序集未启用回退")
             if run.status not in (RunStatus.DEGRADED, RunStatus.ABORTED):
                 raise ValueError("仅在 DEGRADED/ABORTED 状态可回退: " + run.status.value)
             if not run.closed:
@@ -830,7 +963,7 @@ class Framework:
 
     # ---------------- 任务租约（v1.3：多执行器互斥） ----------------
     def claim_task(self, run_id: str, task_id: str, owner: str,
-                   ttl_sec: float = 60.0) -> bool:
+                   ttl_sec: float = 60.0, polling: bool = False) -> bool:
         """原子领取任务租约。返回是否领取成功。
 
         单条 UPDATE 做 CAS（跨进程也互斥），随后只更新该任务自己的 data JSON。
@@ -839,11 +972,22 @@ class Framework:
         """
         now = self.clock()
         with self._atomic():
+            # Check under BEGIN IMMEDIATE, including the time before precheck.
+            record = self.store.task_by_id(task_id)
+            if record and self.store.probing(record[1].device_id, now):
+                return False
+            if record and record[1].resources:
+                task = record[1]
+                if task.state == TaskState.PENDING and task_id not in self.dispatchable(run_id):
+                    return False
+                busy = self.store.busy_resources(now)
+                if any(busy.get(key, task_id) != task_id for key in task.resources):
+                    return False
             cur = self.store.conn.execute(
                 """UPDATE tasks SET claimed_by=?, lease_until=?
-                   WHERE task_id=? AND run_id=? AND state IN ('PENDING','RETRYING')
+                   WHERE task_id=? AND run_id=? AND (state IN ('PENDING','RETRYING') OR (? AND state='RUNNING'))
                      AND (claimed_by='' OR claimed_by=? OR lease_until<=?)""",
-                (owner, now + ttl_sec, task_id, run_id, owner, now))
+                (owner, now + ttl_sec, task_id, run_id, int(polling), owner, now))
             if cur.rowcount == 0:
                 return False
             self.store.update_task_fields(
@@ -955,28 +1099,43 @@ class Framework:
         return out
 
     # ---------------- 级联上报 ----------------
-    def report_up(self, upper: "Framework", aggregate: Optional[str] = None) -> None:
-        """向上一级上报本级汇总状态视图。
+    def cascade_status(self) -> dict:
+        """Current subtree summary for local reads, without allocating an outbound sequence."""
+        from .cascade import snapshot
+        return snapshot(self)
 
-        不携带 run_id，中间层不重算（转发自己的 view_status）。
-        v1.1（G7）：按 node_id 记录，同层多个子节点互不覆盖；视图持久化。
-        """
-        if aggregate is None:
-            aggregate = self.view_status
-        upper.child_views[self.node_id] = aggregate
-        was_stale = bool(upper.store.load_child_views_meta().get(self.node_id, {}).get("stale"))
-        upper.store.save_child_view(self.node_id, self.level, aggregate,
-                                    last_seen=upper.clock(), stale=0)
-        upper.append_audit("child_status_reported", "framework", {
-            "from_node": self.node_id, "from_level": self.level, "status": aggregate,
-            "was_stale": was_stale,
-        }, origin_level=self.level)
-        if was_stale:
-            upper.append_audit("child_view_recovered", "framework", {
-                "from_node": self.node_id, "status": aggregate}, origin_level=self.level)
-        if aggregate in ("DEGRADED", "ABORTED"):
-            upper.degraded_reports += 1
-        upper.recompute_view()
+    def cascade_report(self, aggregate: Optional[str] = None) -> dict:
+        """Create a JSON-ready status frame. Retries reuse this same frame."""
+        from .cascade import snapshot
+        return snapshot(self, emit=True, aggregate=aggregate)
+
+    def receive_report(self, report: dict) -> dict:
+        """Apply one direct child's snapshot, returning a delivery acknowledgement."""
+        from .cascade import accept
+        return accept(self, report)
+
+    def report_up(self, upper: "Framework", aggregate: Optional[str] = None) -> dict:
+        """Single-host convenience adapter. No transport is required in the engine."""
+        return upper.receive_report(self.cascade_report(aggregate))
+
+    def child_statuses(self) -> dict:
+        """Include expired heartbeats in read-only views even between daemon scans."""
+        children = self.store.load_child_views_meta()
+        if self.workspace:
+            for name, child in self.workspace.children.items():
+                if child.get("required", True) and name not in children:
+                    children[name] = dict(status="UNKNOWN", level=child["level"],
+                                          last_seen=0, stale=False, missing=True)
+        now = self.clock()
+        for meta in children.values():
+            if self._expired(meta, now):
+                meta["stale"] = True
+        return children
+
+    def _expired(self, meta, now):
+        return (self.stale_after > 0 and not meta["stale"]
+                and bool(meta["last_seen"] or meta.get("report"))
+                and now - meta["last_seen"] > self.stale_after)
 
     def scan_stale(self) -> List[str]:
         """v1.2：扫描超过 stale_after 未上报的子节点，打标并审计（只标一次）。
@@ -985,12 +1144,14 @@ class Framework:
         """
         if self.stale_after <= 0:
             return []
+        with self.store.transaction():
+            return self._scan_stale_locked()
+
+    def _scan_stale_locked(self):
         now = self.clock()
         hit: List[str] = []
         for node, meta in self.store.load_child_views_meta().items():
-            if meta["stale"] or not meta["last_seen"]:
-                continue
-            if now - meta["last_seen"] > self.stale_after:
+            if self._expired(meta, now):
                 self.store.mark_child_stale(node, True)
                 self.append_audit("child_view_stale", "framework", {
                     "from_node": node, "from_level": meta["level"],
@@ -1003,23 +1164,11 @@ class Framework:
         return hit
 
     def recompute_view(self) -> str:
-        """v1.2 合成规则：任一过期/DEGRADED/ABORTED -> DEGRADED；
-        任一未完成 -> RUNNING；全部 SUCCESS -> SUCCESS。过期节点只影响本级视图，
-        不改写子节点原状态（恢复上报后可自动回退为正常）。"""
-        if self.stale_after > 0:
+        """Reload persisted state so another process's updates supersede our cache."""
+        with self.store.transaction():
             self.scan_stale()
-        meta = self.store.load_child_views_meta()
-        views = {n: m["status"] for n, m in meta.items()}
-        views.update(self.child_views)
-        self.child_views = views
-        vals = list(views.values())
-        stale = any(m["stale"] for m in meta.values())
-        if stale or any(v in ("DEGRADED", "ABORTED") for v in vals):
-            self.view_status = "DEGRADED"
-        elif any(v not in ("SUCCESS",) for v in vals):
-            self.view_status = "RUNNING"
-        elif vals:
-            self.view_status = "SUCCESS"
+            self.view_status = self.cascade_status()["status"]
+            self.child_views = self.store.load_child_views()
         return self.view_status
 
     def sync_view_from_run(self, run_id: str) -> str:

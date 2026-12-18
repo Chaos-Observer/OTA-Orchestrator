@@ -251,7 +251,8 @@ class TestRollbackMode(unittest.TestCase):
         body = ""
         for name in ("engine.py", "executor.py", "rules.py", "scripts.py",
                      "notifier.py", "web.py"):
-            path = os.path.join(ROOT, "ota", name)
+            path = (os.path.join(ROOT, "ota_web", "server.py") if name == "web.py"
+                    else os.path.join(ROOT, "ota", name))
             if os.path.exists(path):
                 with io.open(path, encoding="utf-8") as f:
                     body += f.read() + "\n"
