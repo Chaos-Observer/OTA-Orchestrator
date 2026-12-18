@@ -206,7 +206,7 @@ class Wired(unittest.TestCase):
         web.py / engine.py / auditor.py 里找这个字面量 —— `_KEYS[k]["applied"]`
         里写的人话说明不算数，只认真实调用。
         """
-        src = "\n".join([_read("ota", "web.py"), _read("ota", "engine.py"),
+        src = "\n".join([_read("ota_web", "server.py"), _read("ota", "engine.py"),
                          _read("ota", "auditor.py")])
         missing = []
         for key in st._KEYS:
@@ -292,7 +292,7 @@ class ReadonlyGuard(unittest.TestCase):
 
     def test_settings_change_is_audited(self):
         """改设置必须留审计 —— 它改的是系统行为，不是普通数据。"""
-        src = _read("ota", "web.py")
+        src = _read("ota_web", "server.py")
         i = src.index("def _set_settings(")
         blk = src[i:i + 2400]
         self.assertIn("append_audit", blk)

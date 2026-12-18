@@ -33,41 +33,26 @@ import json
 import os
 import sys
 
-from .auditor import AuditLog
-from .engine import Framework
 from .models import Rollout
 from .rules import (
     load_archive, load_instance, load_rule_template, load_type_template,
     validate_archive, validate_contract, validate_instance, validate_type_template,
 )
 from .scripts import parse_result
-from .storage import Store
+from .runtime import STATE_ROOT, make_framework
 
 CONFIG_ROOT = "config"
-STATE_ROOT = ".ota-state"
 
 
-def make_framework(level: int = 1, node_id: str = "",
-                   stale_after: float = 0.0, state_root: str = "",
-                   audit_rotate_mb: float = 0,
-                   audit_rotate_events: int = 0) -> Framework:
-    """构造框架实例。
-
-    `audit_rotate_mb` / `audit_rotate_events` 都为 0 表示审计不轮转，与 v2.11
-    完全一致；只有常驻的 serve 默认打开（见 --audit-rotate-mb）。
-    """
-    root = state_root or STATE_ROOT
-    os.makedirs(root, exist_ok=True)
-    store = Store(os.path.join(root, "ota.db"))
-    audit = AuditLog(
-        os.path.join(root, "audit.wal"),
-        max_bytes=int(audit_rotate_mb * 1024 * 1024) if audit_rotate_mb else 0,
-        max_events=int(audit_rotate_events or 0))
-    return Framework(level, store, audit, node_id=node_id, stale_after=stale_after)
+def _framework(args):
+    ws = getattr(args, "workspace", None)
+    if ws:
+        return ws.framework()
+    return make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
 
 
 def cmd_init(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     root = getattr(args, "config_root", CONFIG_ROOT)
     rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
     tt = load_type_template(os.path.join(root, "types", args.type + ".yaml"))
@@ -193,9 +178,9 @@ def cmd_plan(args) -> int:
 
 
 def cmd_run(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     rollout = None
-    if args.rollout and args.rollout != "all":
+    if args.rollout is not None:
         rollout = Rollout(
             mode=args.rollout,
             canary_count=args.canary_count,
@@ -218,7 +203,7 @@ def cmd_run(args) -> int:
 
 
 def cmd_precheck(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     try:
         passed = fw.precheck(args.run, args.task, args.hw_model,
                              args.allowed.split(","))
@@ -237,7 +222,7 @@ def _read_result(args) -> dict:
 
 
 def cmd_report(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     raw = _read_result(args)
     rules = load_rule_template(os.path.join(getattr(args, "config_root", CONFIG_ROOT), "rules.schema.yaml"))
     try:
@@ -254,7 +239,7 @@ def cmd_report(args) -> int:
 
 
 def cmd_rollback(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     try:
         new_run = fw.confirm_rollback(args.run, args.operator)
     except ValueError as e:
@@ -269,7 +254,7 @@ def cmd_rollback(args) -> int:
 
 
 def cmd_status(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     run = fw.get_run(args.run)
     if run is None:
         print("切换单不存在: " + args.run)
@@ -286,11 +271,16 @@ def cmd_status(args) -> int:
               (t.task_id, t.device_id, t.state.value, t.attempts, t.precheck_passed,
                t.stage or "-", t.progress, t.error_code or "-", t.log_ref or "-",
                t.claimed_by or "-"))
+        if t.resources:
+            print("      互斥资源=%s" % ", ".join(t.resources))
+        if t.execution:
+            print("      操作=%s 状态=%s 待处理=%s" % (
+                t.execution.get("id"), t.execution["phase"], t.execution.get("request", "-")))
     return 0
 
 
 def cmd_audit(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     events = fw.audit.events(args.type)
     st = fw.audit.rotation_stats()
     print("审计事件数=%d 哈希链有效=%s" % (len(events), fw.audit.chain_valid()))
@@ -316,7 +306,7 @@ def cmd_audit(args) -> int:
 
 def cmd_audit_rotate(args) -> int:
     """手工封存当前审计段（归档/巡检前的显式动作）。"""
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     before = fw.audit.rotation_stats()["segments"]
     if not fw.audit.rotate_now():
         print("未轮转：活动段为空，或文件正被其他进程占用（可稍后重试）")
@@ -334,33 +324,47 @@ def cmd_audit_rotate(args) -> int:
 
 
 def cmd_cascade_report(args) -> int:
-    fw = make_framework(args.level, args.node, state_root=getattr(args, "state_root", STATE_ROOT))
-    aggregate = fw.sync_view_from_run(args.run)
-    print("本级 %d 汇总视图 = %s" % (args.level, aggregate))
-    # 上报到上级框架实例（同进程演示，真实部署走 MQTT）
-    upper = make_framework(args.level - 1, state_root=args.upper_state)
-    fw.report_up(upper, aggregate)
-    print("上级 %d 视图 = %s, degraded 上报数 = %d" %
-          (args.level - 1, upper.view_status, upper.degraded_reports))
-    return 0
+    with make_framework(args.level, args.node, stale_after=args.stale_after,
+                        state_root=args.state_root) as fw:
+        if args.run and not fw.get_run(args.run):
+            raise ValueError("切换单不存在: " + args.run)
+        if getattr(args, "workspace", None):
+            args.workspace.attach(fw)
+            if not args.snapshot:
+                from .sync import CascadeRuntime
+                ack = CascadeRuntime(fw).step()
+                if not ack:
+                    raise ValueError("未配置上级节点")
+                print(json.dumps(ack, ensure_ascii=False))
+                return 0
+        if args.snapshot:
+            print(json.dumps(fw.cascade_status(), ensure_ascii=False))
+            return 0
+        if args.level <= 1 or os.path.realpath(args.state_root) == os.path.realpath(args.upper_state):
+            raise ValueError("请指定不同的上级状态目录和有效层级")
+        with make_framework(args.level - 1, state_root=args.upper_state) as upper:
+            frame = fw.cascade_report()
+            ack = upper.receive_report(frame)
+            print(json.dumps({"report": frame, "ack": ack}, ensure_ascii=False))
+            return 0 if ack["accepted"] else 1
 
 
 def cmd_dispatch(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     ids = fw.dispatchable(args.run)
     print("可调度任务 %d: %s" % (len(ids), " ".join(ids) or "-"))
     return 0
 
 
 def cmd_tick(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     hit = fw.tick()
     print("超时任务 %d: %s" % (len(hit), " ".join(hit) or "-"))
     return 0
 
 
 def cmd_abort(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     try:
         run = fw.abort_run(args.run, args.operator)
     except ValueError as e:
@@ -372,7 +376,7 @@ def cmd_abort(args) -> int:
 
 
 def cmd_audit_export(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     if args.since <= 0:
         # 默认导出跨段全量：轮转后只导出活动段会让人以为审计就这么点
         batch = fw.export_audit_batch_after("")
@@ -388,7 +392,7 @@ def cmd_audit_export(args) -> int:
 
 
 def cmd_audit_import(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     with open(args.file, "r", encoding="utf-8") as f:
         batch = json.load(f)
     ok, msg = fw.import_audit_batch(batch)
@@ -396,9 +400,33 @@ def cmd_audit_import(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_reconcile(args) -> int:
+    from .recovery import reconcile
+    fw = _framework(args)
+    try:
+        result = fw.store.holds() if args.command == "holds" else reconcile(
+            fw, args.run, args.task, args.operation_id, args.operator, args.decision,
+            args.evidence, args.version, args.script_dir)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    finally:
+        fw.close()
+
+
+def cmd_control(args) -> int:
+    from .operations import request_control
+    fw = _framework(args)
+    try:
+        print(json.dumps(request_control(fw, args.run, args.task, args.action, args.operator,
+                                         args.operation_id)))
+        return 0
+    finally:
+        fw.close()
+
+
 def cmd_execute(args) -> int:
     from .executor import Executor
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     ex = Executor(fw, script_dir=args.script_dir, owner=args.owner)
     try:
         records = ex.execute_ready(args.run)
@@ -413,7 +441,7 @@ def cmd_execute(args) -> int:
 
 
 def cmd_approve(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     try:
         run = fw.approve_run(args.run, args.operator, args.level)
     except ValueError as e:
@@ -425,7 +453,7 @@ def cmd_approve(args) -> int:
 
 
 def cmd_reject(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     try:
         run = fw.reject_run(args.run, args.operator, args.reason)
     except ValueError as e:
@@ -436,7 +464,7 @@ def cmd_reject(args) -> int:
 
 
 def cmd_resolve(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     arc = fw.resolve_version(args.version_set, args.policy, args.version or "",
                              args.device_type)
     if arc is None:
@@ -448,7 +476,7 @@ def cmd_resolve(args) -> int:
 
 
 def cmd_gc_versions(args) -> int:
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     removed = fw.gc_versions(args.version_set, args.retain,
                              [v for v in args.protect.split(",") if v])
     print("已回收版本档 %d 个: %s" % (len(removed), " ".join(removed) or "-"))
@@ -496,7 +524,7 @@ def reload_config(fw, config_root: str) -> dict:
 def cmd_reload(args) -> int:
     from .config_watch import ConfigWatcher
     from .rules import config_paths
-    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    fw = _framework(args)
     watcher = ConfigWatcher(config_paths(getattr(args, "config_root", CONFIG_ROOT)), root=getattr(args, "config_root", CONFIG_ROOT))
     changed = watcher.changed()
     if not changed:
@@ -511,16 +539,64 @@ def cmd_reload(args) -> int:
     return 0
 
 
+def cmd_workspace(args):
+    from .workspace import Workspace
+    if not args.home:
+        raise ValueError("请指定 --home")
+    if args.action == "init":
+        ws = Workspace.init(args.home, args.node, args.level)
+    elif args.action == "restore":
+        if not args.backup:
+            raise ValueError("请指定 --backup 备份目录")
+        ws = Workspace.restore(args.backup, args.home)
+    else:
+        ws = Workspace.open(args.home)
+    if args.action == "backup":
+        if not args.backup:
+            raise ValueError("请指定 --backup 新目录")
+        result = ws.backup(args.backup)
+    elif args.action == "clean":
+        result = ws.clean(args.days, args.apply)
+    else:
+        with ws.framework() as fw:
+            result = ws.inspect(fw, check=args.action in ("check", "restore"))
+    print(json.dumps(result, ensure_ascii=False))
+    return int(not result.get("ok", True))
+
+
+def cmd_campaign(args):
+    from .campaign import campaigns, submit
+    if not args.home:
+        raise ValueError("请指定 --home")
+    with args.workspace.framework() as fw:
+        if args.action == "submit":
+            result = submit(fw, args.route, args.instance, args.version, args.group, args.id)
+        else:
+            result = campaigns(fw, args.group)
+        print(json.dumps(result, ensure_ascii=False))
+        return int(isinstance(result, dict) and result["status"] == "REJECTED")
+
+
 def cmd_serve(args) -> int:
     from .daemon import Daemon
     fw = make_framework(args.level, args.node, stale_after=args.stale_after,
                         state_root=getattr(args, "state_root", STATE_ROOT),
                         audit_rotate_mb=getattr(args, "audit_rotate_mb", 0),
                         audit_rotate_events=getattr(args, "audit_rotate_events", 0))
+    ws = getattr(args, "workspace", None)
+    if ws:
+        ws.attach(fw)
+        if args.upper_level or args.cascade:
+            fw.close()
+            raise ValueError("工作空间模式使用 node.yaml 配置级联")
     upper = None
+    if args.cascade and (not 0 < args.upper_level < args.level
+                         or os.path.realpath(args.state_root) == os.path.realpath(args.upper_state)):
+        fw.close()
+        raise ValueError("级联需要不同的上级状态目录以及小于本级的正数 --upper-level")
     if args.upper_level > 0:
         upper = make_framework(args.upper_level, state_root=args.upper_state)
-        print("审计上报目标：本级 L%d -> 上级 L%d（%s）" %
+        print("上报目标：本级 L%d -> 上级 L%d（%s）" %
               (args.level, args.upper_level, args.upper_state))
     from .config_watch import ConfigWatcher
     from .rules import config_paths
@@ -538,24 +614,40 @@ def cmd_serve(args) -> int:
               (len(changed), len(result["loaded"]), len(result["skipped"])), flush=True)
 
     executor = None
-    if args.script_dir:
+    if args.script_dir or (ws and ws.spec.get("execute")):
         from .executor import Executor
         executor = Executor(fw, script_dir=args.script_dir,
                             owner=args.node or "executor-1",
-                            rules=_lrt(os.path.join(getattr(args, "config_root", CONFIG_ROOT),
-                                                    "rules.schema.yaml")))
+                            rules=_lrt(os.path.join(args.config_root, "rules.schema.yaml")))
     d = Daemon(fw, upper, interval=args.interval,
                cursor_path=os.path.join(getattr(args, "state_root", STATE_ROOT), "audit_cursor.json"),
                audit_batch_size=args.batch_size, executor=executor,
                config_watcher=watcher, on_config_change=on_config_change,
+               cascade_topic="ota/status" if args.cascade else "",
+               upload_audit=not args.cascade or args.with_audit,
                heartbeat_every=getattr(args, "heartbeat_every", 0))
-    d.run()
+    try:
+        if ws:
+            from .sync import CascadeRuntime
+            with CascadeRuntime(fw):
+                d.run()
+        else:
+            d.run()
+    finally:
+        fw.close()
+        if upper:
+            upper.close()
     return 0
 
 
 def cmd_web(args) -> int:
-    from .web import main as web_main
-    return web_main([
+    try:
+        from ota_web.server import main as web_main
+    except ModuleNotFoundError as exc:
+        if exc.name != "ota_web":
+            raise
+        raise ValueError("请安装 ota-manage-web，源码部署可执行 python -m pip install ./ota_web") from exc
+    return web_main((["--home", args.home] if args.home else []) + [
         "--state-root", getattr(args, "state_root", STATE_ROOT), "--host", args.host,
         "--port", str(args.port), "--level", str(args.level),
         "--node", args.node, "--token", args.token,
@@ -568,6 +660,8 @@ def cmd_web(args) -> int:
 def cmd_bundle(args) -> int:
     from .bundle import create_bundle, import_bundle, inspect_bundle
     try:
+        if args.action != "import" and (args.dry_run or args.targets_file):
+            raise ValueError("--dry-run 和 --targets-file 仅供 import 使用")
         if args.action == "create":
             r = create_bundle(args.instance, getattr(args, "config_root", CONFIG_ROOT), args.output,
                               scripts_root=args.scripts_root,
@@ -576,6 +670,11 @@ def cmd_bundle(args) -> int:
                               operator=args.operator)
             print("已创建迁移包 %s（%d 文件，hash=%s）" %
                   (r["bundle"], r["files"], r["bundle_hash"][:16]))
+            print("  版本档 %d 个，制品 %d 个" % (len(r["versions"]), len(r["artifacts"])))
+            if not r["has_program"]:
+                print("  注意：包内无程序，请核对脚本根目录或在目标端配置执行目录")
+            for name in r["missing_artifacts"]:
+                print("  未随包提供: " + name)
         elif args.action in ("inspect", "verify"):
             r = inspect_bundle(args.bundle, verify=(args.action == "verify"))
             print("实例=%s 包版本=%s 文件=%d 校验=%s" %
@@ -591,11 +690,29 @@ def cmd_bundle(args) -> int:
                           "script_set_id", "script_version", "with_archives", "with_members"):
                     print("  %s: %s" % (k, m.get(k)))
         elif args.action == "import":
+            targets = None
+            if args.targets_file:
+                import yaml
+                try:
+                    with open(args.targets_file, encoding="utf-8-sig") as file:
+                        data = yaml.safe_load(file)
+                except yaml.YAMLError as exc:
+                    raise ValueError("设备清单格式错误") from exc
+                targets = data.get("targets") if isinstance(data, dict) else data
+                if not isinstance(targets, list):
+                    raise ValueError("设备清单需要 targets 数组")
             r = import_bundle(args.bundle, getattr(args, "config_root", CONFIG_ROOT),
                               scripts_root=args.scripts_root,
-                              operator=args.operator, force=args.force)
-            print("已导入实例 %s，脚本文件 %d 个" %
-                  (r["instance_id"], len(r["scripts_copied"])))
+                              operator=args.operator, force=args.force,
+                              targets=targets, dry_run=args.dry_run)
+            print("%s %s，启用设备 %d 台，版本档 %d 个，制品 %d 个" %
+                  ("预检实例" if args.dry_run else "已导入实例", r["instance_id"],
+                   r["enabled_targets"], len(r["versions"]), len(r["artifacts"])))
+            print("  实例文件: " + r["instance_file"])
+            print("  程序目录: " + (r["script_dir"] or "未随包提供"))
+            if args.dry_run:
+                for name in r["planned"]:
+                    print("  计划写入: " + name)
             print("  " + r["note"])
         return 0
     except (ValueError, OSError) as e:
@@ -603,8 +720,16 @@ def cmd_bundle(args) -> int:
         return 1
 
 
+def cmd_instance_check(args) -> int:
+    from .script_selftest import instance_check
+    results = instance_check(load_instance(args.config), args.script_dir, args.device, args.invoke)
+    for item in results:
+        print(item["device_id"], " / ".join(item["errors"]) or ("自检通过" if args.invoke else "配置通过"))
+    return int(any(not item["ok"] for item in results))
+
+
 def cmd_script_selftest(args) -> int:
-    """业务脚本接入自检：真实起子进程跑七个入口，校验回传契约。"""
+    """业务脚本接入自检：真实起子进程运行声明的入口，校验回传契约。"""
     from .script_selftest import selftest_script_dir
     rules_path = os.path.join(getattr(args, "config_root", CONFIG_ROOT),
                               "rules.schema.yaml")
@@ -627,7 +752,7 @@ def cmd_script_selftest(args) -> int:
     if r["errors"]:
         print("\n自检未通过：%d 项格式问题（接入后会被框架拒绝）" % len(r["errors"]))
         return 1
-    print("\n自检通过：七个入口回传均满足框架契约")
+    print("\n自检通过：已声明的入口回传均满足框架契约")
     if r["hints"]:
         print("另有 %d 项语义提示（不是错误，框架会据此判定任务终态）"
               % len(r["hints"]))
@@ -644,7 +769,7 @@ def cmd_script_check(args) -> int:
         for e in errors:
             print("  - " + e)
         return 1
-    print("脚本契约校验通过: %s（7 入口 + script.yaml 齐全）" % args.script_dir)
+    print("脚本契约校验通过: %s（已核对入口和 script.yaml）" % args.script_dir)
     if rules is None:
         print("  提示：未找到 %s，未按元规则模板校验必需入口" % rules_path)
     return 0
@@ -655,6 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 目录参数做成全局：原先只有 web 子命令有 --state-root，其他命令写死
     # .ota-state / config，多环境运维无法切换（审查发现）。
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--home", help="节点工作空间，使用其 config 和 state")
     common.add_argument("--state-root", default=STATE_ROOT,
                         help="运行状态目录（SQLite + 审计 WAL）")
     common.add_argument(
@@ -667,6 +793,42 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add(name: str, **kw):
         return sub.add_parser(name, parents=[common], **kw)
+
+    sp = add("workspace", help="节点目录、完整性和离线备份")
+    sp.add_argument("action", choices=["init", "inspect", "check", "backup", "restore", "clean"])
+    sp.add_argument("--node", default="local")
+    sp.add_argument("--level", type=int, default=1)
+    sp.add_argument("--backup", help="外部备份目录")
+    sp.add_argument("--days", type=int, default=7)
+    sp.add_argument("--apply", action="store_true", help="实际清理成功任务工作目录，默认只预览")
+    sp.set_defaults(func=cmd_workspace)
+
+    sp = add("campaign", help="按路径下发升级请求或查询任务组")
+    sp.add_argument("action", choices=["submit", "list"])
+    sp.add_argument("--route", nargs="+", default=[])
+    sp.add_argument("--instance")
+    sp.add_argument("--version")
+    sp.add_argument("--group", help="跨节点升级任务组 ID")
+    sp.add_argument("--id", help="幂等请求 ID")
+    sp.set_defaults(func=cmd_campaign)
+
+    add("holds", help="列出待核实设备及资源").set_defaults(func=cmd_reconcile)
+    sp = add("reconcile", help="按原操作编号复查现场，或记录人工核实结果并解除占用")
+    for key in ("run", "task", "operation-id", "operator"):
+        sp.add_argument("--" + key, required=True)
+    sp.add_argument("--decision", required=True, choices=["query", "success", "failed", "stopped"])
+    sp.add_argument("--evidence", default="")
+    sp.add_argument("--version", default="")
+    sp.add_argument("--script-dir", default="")
+    sp.set_defaults(func=cmd_reconcile)
+
+    sp = add("control", help="提交异步任务控制请求，由下一轮执行器处理")
+    sp.add_argument("--run", required=True)
+    sp.add_argument("--task", required=True)
+    sp.add_argument("--operator", required=True)
+    sp.add_argument("--operation-id", help="仅对匹配的操作编号提交请求")
+    sp.add_argument("--action", choices=["query", "pause", "resume", "cancel"], required=True)
+    sp.set_defaults(func=cmd_control)
 
     sp = add("init", help="注册实例与发布版本档")
     sp.add_argument("--instance", default="robot-mcu-v2")
@@ -682,7 +844,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--version", required=True)
     sp.add_argument("--hash", dest="hash_value", default="",
                     help="可选；缺省取版本档 manifest_hash，给出则必须一致")
-    sp.add_argument("--rollout", choices=["all", "canary", "staged"], default="all")
+    sp.add_argument("--rollout", choices=["all", "canary", "staged"], help="省略时使用实例默认灰度策略")
     sp.add_argument("--canary-count", type=int, default=1)
     sp.add_argument("--batch-size", type=int, default=1)
     sp.add_argument("--abort-threshold", type=float, default=0.1)
@@ -719,8 +881,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("audit-rotate", help="手工封存当前审计段")
     sp.set_defaults(func=cmd_audit_rotate)
 
-    sp = add("cascade-report", help="向上级上报汇总视图")
-    sp.add_argument("--run", required=True)
+    sp = add("cascade-report", help="按实例汇总本级和下级的最新状态")
+    sp.add_argument("--run", help="兼容原调用，校验本级切换单存在，仍汇总整个节点")
+    sp.add_argument("--snapshot", action="store_true", help="只查看当前汇总，不发送")
+    sp.add_argument("--stale-after", type=float, default=0.0)
     sp.add_argument("--level", type=int, default=2)
     sp.add_argument("--node", default="", help="本节点 ID（同层多台区分），缺省 L<level>")
     sp.add_argument("--upper-state", default="",
@@ -754,7 +918,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--interval", type=float, default=5.0)
     sp.add_argument("--stale-after", type=float, default=0.0,
                     help="子节点视图过期秒数，0=关闭")
-    sp.add_argument("--upper-level", type=int, default=0, help=">0 时启用审计上报")
+    sp.add_argument("--with-audit", action="store_true", help="使用 --cascade 时额外启用独立审计批次上报")
+    sp.add_argument("--cascade", action="store_true", help="每轮向上级发送本级状态及有界失败摘要")
+    sp.add_argument("--upper-level", type=int, default=0, help="上级层级，未指定 --cascade 时沿用审计上报")
     sp.add_argument("--upper-state", default="")
     sp.add_argument("--batch-size", type=int, default=0)
     sp.add_argument("--script-dir", default="", help="脚本集目录；给出时启用执行器")
@@ -819,14 +985,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--bundle", default="", help="包路径（inspect/verify/import）")
     sp.add_argument("--output", default="ota-bundle.tar.gz", help="输出路径（create）")
     sp.add_argument("--scripts-root", default="")
-    sp.add_argument("--with-archives", action="store_true")
+    sp.add_argument("--with-archives", action="store_true", help="携带配置目录 archives 下可用的制品")
+    sp.add_argument("--dry-run", action="store_true", help="import 仅预检，不写入")
+    sp.add_argument("--targets-file", help="import 使用目标现场的 YAML/JSON 清单替换成员")
     sp.add_argument("--with-members", action="store_true")
     sp.add_argument("--force", action="store_true", help="覆盖已存在实例配置")
     sp.add_argument("--operator", default="cli")
     sp.set_defaults(func=cmd_bundle)
 
+    sp = add("instance-check", help="检查实例 YAML、目标和程序入口")
+    sp.add_argument("--config", required=True)
+    sp.add_argument("--script-dir", default="")
+    sp.add_argument("--device", default="")
+    sp.add_argument("--invoke", action="store_true", help="真实调用程序，仅用于支持 selftest 的测试环境")
+    sp.set_defaults(func=cmd_instance_check)
+
     sp = add("script-selftest",
-             help="脚本接入自检：真实调用七入口并校验回传契约（勿对生产脚本集执行）")
+             help="脚本接入自检：真实调用生效入口并校验回传契约（勿对生产脚本集执行）")
     sp.add_argument("--script-dir", required=True,
                     help="脚本集目录（与 script-check 一致）")
     sp.add_argument("--timeout", type=int, default=30,
@@ -850,6 +1025,15 @@ def main() -> int:
     if getattr(args, "upper_state", "") == "" and args.command == "cascade-report":
         args.upper_state = os.path.join(getattr(args, "state_root", STATE_ROOT), "upper")
     try:
+        if args.home and args.command != "workspace":
+            from .workspace import Workspace
+            ws = args.workspace = Workspace.open(args.home)
+            args.state_root, args.config_root = str(ws.state), str(ws.config)
+            if args.command in ("serve", "web", "cascade-report"):
+                args.node, args.level = ws.node, ws.level
+                args.stale_after = ws.cascade.get("stale_after_sec", 30)
+            if args.command == "serve" and "--interval" not in sys.argv[1:]:
+                args.interval = ws.cascade.get("interval_sec", 5)
         return args.func(args)
     except KeyboardInterrupt:
         print("\n已中断")

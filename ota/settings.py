@@ -47,14 +47,14 @@ _KEYS = {
     "web.writable": {
         "default": False,
         "kind": "bool",
-        "applied": "ota/web.py: WebState.writable（写操作门禁 _require_writable）",
+        "applied": "ota_web/server.py: WebState.writable（写操作门禁 _require_writable）",
         "desc": "允许写操作。等价于 serve --writable。关掉后界面只能查、不能改。",
         "restart": False,
     },
     "web.operator_default": {
         "default": "web",
         "kind": "str",
-        "applied": "ota/web.py: GET settings 返回的 operator_default（前端操作者缺省值）",
+        "applied": "ota_web/server.py: GET settings 返回的 operator_default（前端操作者缺省值）",
         "desc": "审计里缺省的操作者名。请求里带了 operator 时以请求为准。",
         "restart": False,
     },

@@ -129,8 +129,8 @@ def web_surface(root=ROOT):
     刻意不拿整份源码做子串匹配 —— 那样 `audit` 会在任意注释里命中，守护断言
     等于没写。只认这四种真实入口声明。
     """
-    web = _read(root, "ota", "web.py")
-    js = _read(root, "ota", "web", "app.js")
+    web = _read(root, "ota_web", "server.py")
+    js = _read(root, "ota_web", "static", "app.js")
     tokens = set(re.findall(r'path == "([^"]+)"', web))          # 静态路由
     for grp in re.findall(r'parts\[\d+\] in \(([^)]*)\)', web):  # 动态路由动作名
         tokens.update(re.findall(r'"([a-z0-9/-]+)"', grp))
@@ -213,8 +213,9 @@ class CliWebParity(unittest.TestCase):
         """
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        os.makedirs(os.path.join(tmp.name, "ota", "web"))
-        for rel in (("ota", "cli.py"), ("ota", "web.py"), ("ota", "web", "app.js")):
+        os.makedirs(os.path.join(tmp.name, "ota"))
+        os.makedirs(os.path.join(tmp.name, "ota_web", "static"))
+        for rel in (("ota", "cli.py"), ("ota_web", "server.py"), ("ota_web", "static", "app.js")):
             shutil.copy(os.path.join(ROOT, *rel), os.path.join(tmp.name, *rel))
 
         base = diff_commands(tmp.name, self.NO_WEB)
@@ -246,8 +247,8 @@ class CliWebParity(unittest.TestCase):
 
     def test_recently_added_commands_are_reachable(self):
         """v2.12.2 补齐的三个：路由、前端分派、页面按钮三处都要在。"""
-        web = _read(ROOT, "ota", "web.py")
-        js = _read(ROOT, "ota", "web", "app.js")
+        web = _read(ROOT, "ota_web", "server.py")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         for needle, where in (("audit/rotate", web), ("scripts/check", web),
                               ("scripts/selftest", web),
                               ("rotate-audit", js), ("check-script-set", js),
@@ -275,12 +276,11 @@ class EventLabels(unittest.TestCase):
 
     def backend_event_types(self):
         import ast
-        root = os.path.join(ROOT, "ota")
         out = set()
-        for fn in sorted(os.listdir(root)):
-            if not fn.endswith(".py"):
-                continue
-            with io.open(os.path.join(root, fn), encoding="utf-8") as f:
+        paths = (os.path.join(ROOT, package, fn) for package in ("ota", "ota_web")
+                 for fn in os.listdir(os.path.join(ROOT, package)) if fn.endswith(".py"))
+        for path in paths:
+            with io.open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
@@ -302,7 +302,7 @@ class EventLabels(unittest.TestCase):
         return out
 
     def frontend_labels(self):
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         blk = re.search(r"var EVENT_LABEL = \{([\s\S]*?)\n\};", js)
         self.assertIsNotNone(blk, "EVENT_LABEL 解析失败")
         return set(re.findall(r"(\w+):\s*\"", blk.group(1)))
@@ -330,7 +330,7 @@ class NavCounts(unittest.TestCase):
     """
 
     def test_counts_cover_entities_shown_in_kpi(self):
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         blk = re.search(r"var counts = \{([\s\S]*?)\n  \};", js)
         self.assertIsNotNone(blk, "counts 字面量解析失败，结构可能改了")
         keys = set(re.findall(r"(\w+):", blk.group(1)))
@@ -349,7 +349,7 @@ class NavCounts(unittest.TestCase):
         不用正则匹配这一行：转义层数多，实测把可读的表达式写成了不可读的。
         按行切更直白 —— 也更容易在失败信息里看出到底抓到了什么。
         """
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         start = js.find("var counts = {")
         self.assertGreater(start, -1, "counts 字面量找不到了，结构可能改了")
         end = js.find("};", start)
@@ -369,9 +369,9 @@ class NavCounts(unittest.TestCase):
     def test_every_nav_item_with_count_has_a_source(self):
         """nav-item 的 data-tab 必须能在 counts 里对上，否则显示空白。"""
         import html as _html
-        idx = _read(ROOT, "ota", "web", "index.html")
+        idx = _read(ROOT, "ota_web", "static", "index.html")
         tabs = set(re.findall(r'data-tab="(\w+)"', idx))
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         blk = re.search(r"var counts = \{([\s\S]*?)\n  \};", js)
         keys = set(re.findall(r"(\w+):", blk.group(1)))
         # 这些页签本身没有"计数"概念，空白是正常的
@@ -392,7 +392,7 @@ class SelftestBadge(unittest.TestCase):
     """
 
     def test_badge_text_is_contract_verdict(self):
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         # 契约结论与业务状态必须是两个字段
         self.assertIn('badge("SUCCESS", "合规")', js,
                       "契约合规要用「合规」作徽标文字，不能用脚本自报的 status")
@@ -448,8 +448,8 @@ class BadgeLabels(unittest.TestCase):
         text.js，所以断言也跟着换源 —— 否则它会在「重复表被合并」这件事上报红，
         反过来逼人把重复表加回去。
         """
-        js = _read(ROOT, "ota", "web", "app.js")
-        txt = _read(ROOT, "ota", "web", "text.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
+        txt = _read(ROOT, "ota_web", "static", "text.js")
         badge = re.search(r"var BADGE = \{([\s\S]*?)\n\};", js)
         self.assertIsNotNone(badge, "BADGE 解析失败")
         self.assertNotIn("var STATUS_LABEL", js,
@@ -467,7 +467,7 @@ class BadgeLabels(unittest.TestCase):
         self.assertEqual(missing, [], "这些状态会以英文显示，请补 text.js 的 ENUM: %s" % missing)
 
     def test_badge_uses_status_label_by_default(self):
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         body = js[js.index("function badge("):]
         body = body[:body.index("\nfunction eventLabel")]
         self.assertIn("statusLabel(state)", body,
@@ -476,7 +476,7 @@ class BadgeLabels(unittest.TestCase):
 
     def test_view_status_kpi_uses_text_variant(self):
         """状态词不能用数字字号渲染 —— 27px 的英文会占满整张卡片。"""
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         body = js[js.index("kpi(\"级联视图\""):]
         body = body[:body.index("+\n")]     # 该 kpi(...) 调用跨两行，取到语句结束
         self.assertIn("statusLabel(", body, "级联视图 KPI 必须用中文状态名")
@@ -562,7 +562,7 @@ class CrossSegmentCounts(unittest.TestCase):
 
     def test_web_reports_total_not_active(self):
         """Web 的 health / overview 必须用 total_events，否则界面数字会掉。"""
-        with io.open(os.path.join(ROOT, "ota", "web.py"), encoding="utf-8") as f:
+        with io.open(os.path.join(ROOT, "ota_web", "server.py"), encoding="utf-8") as f:
             src = f.read()
         self.assertNotIn('"audit_events": fw.audit.count()', src,
                          "health/overview 不能用 count()（只含活动段）")
@@ -571,7 +571,7 @@ class CrossSegmentCounts(unittest.TestCase):
 
     def test_audit_page_shows_denominator(self):
         """审计页的"共 N 条"必须带全部条数作分母，否则读起来就是"全部只有 N 条"。"""
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         self.assertIn("total_all", js, "前端未使用 total_all 做分母")
         self.assertIn("含封存段", js, "轮转后无法在界面上看到封存段的历史事件")
 
@@ -588,7 +588,7 @@ class AuditHeadSync(unittest.TestCase):
     """
 
     def test_scope_text_extracted_and_synced(self):
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         self.assertIn("function auditScopeText(", js, "范围文字必须抽成函数，避免两处各算一遍")
         self.assertIn("function syncAuditHead(", js, "头部文字需要独立同步入口")
         self.assertIn('id="audit-scope-text"', js, "头部范围文字需要可定位的节点")
@@ -598,7 +598,7 @@ class AuditHeadSync(unittest.TestCase):
                       "loadAudit 换了数据必须同步头部，否则范围文字停在旧值")
 
     def test_scope_text_has_denominator(self):
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         body = js[js.index("function auditScopeText("):]
         body = body[:body.index("\nfunction syncAuditHead")]
         self.assertIn("total_all", body, "必须给出「全部 M 条」作为分母")
@@ -658,8 +658,8 @@ class FrontendApiRoutes(unittest.TestCase):
         return out
 
     def test_every_frontend_api_path_has_backend_route(self):
-        js = _read(ROOT, "ota", "web", "app.js")
-        src = _read(ROOT, "ota", "web.py")
+        js = _read(ROOT, "ota_web", "static", "app.js")
+        src = _read(ROOT, "ota_web", "server.py")
         literals = self._backend_literal_paths(src)
         dyn = self._backend_parts_routes(src)
         # 只查写接口为主，但读接口同样该对得上；少量路径由静态资源或前端拼装
@@ -689,7 +689,7 @@ class FrontendApiRoutes(unittest.TestCase):
         段数判断写错不会报错、不会告警，只会让一个功能静默失效 —— 所以
         必须有个用例专门盯着这个数字。
         """
-        src = _read(ROOT, "ota", "web.py")
+        src = _read(ROOT, "ota_web", "server.py")
         dyn = self._backend_parts_routes(src)
         # 该路由必须存在
         self.assertIn(("config", "instances", "delete") and (3, "delete"), dyn,
@@ -706,7 +706,7 @@ class FrontendApiRoutes(unittest.TestCase):
         取窗口 —— 那两个路由分支之后只剩一次方法调用，窗口里没有 delete_instance
         也没有 append_audit，断言会以「行为退化」的样子红掉。按方法体切。
         """
-        src = _read(ROOT, "ota", "web.py")
+        src = _read(ROOT, "ota_web", "server.py")
         blk = _method_body(src, "    def _delete_instance(")
         self.assertIn("os.remove(", blk, "删除实例必须真的删掉配置文件")
         self.assertIn("delete_instance", blk,
@@ -719,7 +719,7 @@ class FrontendApiRoutes(unittest.TestCase):
         实测踩到：Windows 上 rmtree 静默失败，接口返回 200「已删除」而目录
         还在，用户以为删了、下次上传还撞名。删完必须复核并如实报错。
         """
-        src = _read(ROOT, "ota", "config_api.py")
+        src = _read(ROOT, "ota_web", "config_api.py")
         i = src.index("def delete_script_set(")
         blk = src[i:i + 2600]
         # 只看真实调用，不看注释 —— 注释里为了说明原因必然会提到 ignore_errors，
@@ -740,8 +740,8 @@ class FrontendApiRoutes(unittest.TestCase):
         只靠截图才能看到的问题，用一条"必须挂这个 class"的静态断言兜住：
         删掉 class 就红，不用等人再截一次图。
         """
-        js = _read(ROOT, "ota", "web", "app.js")
-        css = _read(ROOT, "ota", "web", "style.css")
+        js = _read(ROOT, "ota_web", "static", "app.js")
+        css = _read(ROOT, "ota_web", "static", "style.css")
         # app.js 里这段在双引号字符串里，所以 class 名是带反斜杠转义的形态；
         # 断言只看 class 名本身，不绑定引号风格 —— 否则换个引号就误报。
         self.assertIn('set-table', js, "部署参数表没有挂 set-table")
@@ -751,6 +751,6 @@ class FrontendApiRoutes(unittest.TestCase):
 
     def test_script_set_delete_has_ui_entry(self):
         """后端有的删除能力，界面上必须有入口 —— 反向也要对齐。"""
-        js = _read(ROOT, "ota", "web", "app.js")
+        js = _read(ROOT, "ota_web", "static", "app.js")
         self.assertIn('data-action="delete-script-set"', js, "脚本集删除没有界面入口")
         self.assertIn("function deleteScriptSet(", js, "删除脚本集没有前端处理函数")

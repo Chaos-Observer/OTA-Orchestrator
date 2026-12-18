@@ -5,6 +5,8 @@
 脚本集由运维独立维护，框架只通过引用调用，不解析脚本内容。
 """
 
+from .runtime import make_framework
+from .workspace import Workspace
 from .bundle import create_bundle, import_bundle, inspect_bundle
 from .config_watch import ConfigWatcher
 from .rules import validate_contract
@@ -38,9 +40,9 @@ from .models import (
     VersionSet,
 )
 
-__version__ = "2.12.8"   # 与 pyproject.toml 保持一致
+__version__ = "2.15.1"   # 与 pyproject.toml 保持一致
 
-__all__ = ["__version__",
+__all__ = ["__version__", "make_framework", "Workspace",
     "AuditEvent", "DeviceSelector", "DeviceTask", "Instance", "Rollout",
     "RuleTemplate", "Run", "RunStatus", "ScriptRef", "ScriptResult",
     "Strategy", "TaskState", "TypeTemplate", "VersionArchive", "VersionSet",

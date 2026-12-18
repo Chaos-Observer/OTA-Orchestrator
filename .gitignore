@@ -32,3 +32,9 @@ verify/run2.txt
 *.swp
 .DS_Store
 Thumbs.db
+
+# Python distribution artifacts
+/build/
+/ota_web/build/
+/dist/
+/ota_web/dist/

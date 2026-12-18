@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ota-manage-framework"
-version = "2.12.8"
-description = "机器人场景 OTA 管理编排框架（管理编排层，非设备运行时）"
+version = "2.15.1"
+description = "面向一般复杂系统设备的 OTA 升级管理与编排框架"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -18,7 +18,5 @@ dev = ["pytest>=7.0"]
 ota = "ota.cli:main"
 
 [tool.setuptools]
-packages = ["ota", "sim"]
-
-[tool.setuptools.package-data]
-ota = ["web/*.html", "web/*.css", "web/*.js"]
+packages = ["ota"]
+include-package-data = false

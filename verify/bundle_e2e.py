@@ -148,9 +148,9 @@ def s6(d, cfg, sd, out):
     i = inspect_bundle(out, verify=True)
     for key in ("instance_id", "bundle_version", "valid", "problems", "manifest"):
         check(key in i, "Web 返回字段 " + key, "存在")
-    check("create_bundle" in open(os.path.join(ROOT, "ota", "web.py"),
+    check("create_bundle" in open(os.path.join(ROOT, "ota_web", "server.py"),
                                   encoding="utf-8").read() and
-          "bundle/import" in open(os.path.join(ROOT, "ota", "web.py"),
+          "bundle/import" in open(os.path.join(ROOT, "ota_web", "server.py"),
                                   encoding="utf-8").read(),
           "Web 已接入 bundle/create 与 bundle/import", "路由存在")
 

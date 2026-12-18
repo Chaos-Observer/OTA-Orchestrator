@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""文案与术语的唯一来源（ota/web/text.js）：覆盖度与加载顺序。
+"""文案与术语的唯一来源（ota_web/static/text.js）：覆盖度与加载顺序。
 
 为什么需要这组测试
 ------------------
@@ -63,7 +63,7 @@ class EnumCoverage(unittest.TestCase):
     """后端枚举 → 中文名，一个都不能漏。"""
 
     def setUp(self):
-        self.txt = _read("ota", "web", "text.js")
+        self.txt = _read("ota_web", "static", "text.js")
 
     def test_task_state_covers_backend(self):
         """TaskState 的每个值都要有中文名。
@@ -124,8 +124,8 @@ class ViewIntroCoverage(unittest.TestCase):
     """每页都要能回答「这页干什么」「下一步做什么」。"""
 
     def setUp(self):
-        self.txt = _read("ota", "web", "text.js")
-        self.index = _read("ota", "web", "index.html")
+        self.txt = _read("ota_web", "static", "text.js")
+        self.index = _read("ota_web", "static", "index.html")
 
     def test_every_view_has_intro(self):
         # 视图清单取自前端导航，不手写 —— 新增一页时这里自动要引导条
@@ -152,7 +152,7 @@ class TermDictionary(unittest.TestCase):
     """术语卡：每个词要能回答「是什么 / 为什么」。"""
 
     def setUp(self):
-        self.txt = _read("ota", "web", "text.js")
+        self.txt = _read("ota_web", "static", "text.js")
 
     def test_each_term_has_what_and_why(self):
         block = self.txt[self.txt.index("var TERMS"):]
@@ -166,7 +166,7 @@ class TermDictionary(unittest.TestCase):
 
     def test_terms_referenced_by_ui_exist(self):
         """app.js 里 term("xxx") 用到的键必须在 TERMS 里，否则角标会退回原词。"""
-        js = _read("ota", "web", "app.js")
+        js = _read("ota_web", "static", "app.js")
         used = set(re.findall(r'term\("(\w+)"', js))
         self.assertGreater(len(used), 5, "没抓到 term() 调用: %s" % used)
         term_keys = set(re.findall(r"\n    (\w+): \{\n      name:", self.txt))
@@ -193,7 +193,7 @@ class Loadable(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("环境里没有 node，跳过执行校验（静态断言仍然有效）")
-        js = os.path.join(ROOT, "ota", "web", "text.js")
+        js = os.path.join(ROOT, "ota_web", "static", "text.js")
         # 用 global 冒充 window：text.js 是 (function(global){...})(window) 形式，
         # 不依赖 DOM，所以能在 node 里直接跑完 —— 这正是它"只放数据"的收益。
         code = (
@@ -205,7 +205,7 @@ class Loadable(unittest.TestCase):
             "console.log('INTRO:' + Object.keys(window.OTA_TEXT.VIEW_INTRO).length);\n"
             % js
         )
-        r = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([node, "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0,
                          "text.js 执行时抛异常，界面上会整体退回英文：\n%s\n%s"
                          % (r.stdout, r.stderr))
@@ -223,7 +223,7 @@ class Loadable(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("环境里没有 node")
-        js = os.path.join(ROOT, "ota", "web", "text.js")
+        js = os.path.join(ROOT, "ota_web", "static", "text.js")
         code = (
             "global.window = global;\n"
             "require(%r);\n"
@@ -237,7 +237,7 @@ class Loadable(unittest.TestCase):
             "  T.simLabel('no_dot_name','描述').label\n"
             "]));\n" % js
         )
-        r = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([node, "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         vals = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(vals[0], "x")
@@ -252,13 +252,13 @@ class LoadingOrder(unittest.TestCase):
     """加载顺序与路由：错一条，整套文案静默失效。"""
 
     def test_text_js_loads_before_app_js(self):
-        idx = _read("ota", "web", "index.html")
+        idx = _read("ota_web", "static", "index.html")
         self.assertIn('src="/text.js"', idx, "index.html 没加载 text.js")
         self.assertLess(idx.index('src="/text.js"'), idx.index('src="/app.js"'),
                         "text.js 必须在 app.js 之前加载，否则 app.js 读到空对象")
 
     def test_backend_serves_text_js(self):
-        web = _read("ota", "web.py")
+        web = _read("ota_web", "server.py")
         self.assertIn('"/text.js"', web, "后端没有 /text.js 静态路由")
         # 别把 app.js 的路由指错文件 —— 这轮中途真的写错过一次
         m = re.search(r'path == "/app\.js":\s*\n\s*self\._static\("([^"]+)"\)', web)
@@ -266,7 +266,7 @@ class LoadingOrder(unittest.TestCase):
         self.assertEqual(m.group(1), "app.js", "app.js 路由指到了 %s" % m.group(1))
 
     def test_app_js_binds_to_window_ota_text(self):
-        js = _read("ota", "web", "app.js")
+        js = _read("ota_web", "static", "app.js")
         self.assertIn("window.OTA_TEXT", js)
         # 取不到时必须能降级，不能抛异常把整页打死
         self.assertIn("|| {}", js)

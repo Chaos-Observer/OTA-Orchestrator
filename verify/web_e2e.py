@@ -783,14 +783,14 @@ def s15():
               "分段清单最后一段是活动段", len(v.get("files") or []))
 
         # ---- CLI 手工轮转 ----
-        out = subprocess.run([sys.executable, "-m", "ota.cli", "audit-rotate",
+        out = subprocess.run([sys.executable, "-X", "utf8", "-m", "ota.cli", "audit-rotate",
                               "--state-root", d], cwd=ROOT,
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, encoding='utf-8', timeout=120)
         check(out.returncode == 0 and "已轮转" in out.stdout,
               "CLI 手工轮转", out.stdout.strip().splitlines()[:1])
-        out = subprocess.run([sys.executable, "-m", "ota.cli", "audit",
+        out = subprocess.run([sys.executable, "-X", "utf8", "-m", "ota.cli", "audit",
                               "--state-root", d, "--all", "--last", "1"], cwd=ROOT,
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, encoding='utf-8', timeout=120)
         check("全链校验" in out.stdout, "CLI --all 输出全链校验结论",
               out.stdout.strip().splitlines()[-1:] or "")
 
@@ -881,9 +881,9 @@ def s16():
         check(code == 400, "路径穿越被拒", body.get("error", "")[:40])
 
         # Web 与 CLI 结论必须一致：两边各有一套入口，结论不同就是有人在看假报告
-        out = subprocess.run([sys.executable, "-m", "ota.cli", "script-check",
+        out = subprocess.run([sys.executable, "-X", "utf8", "-m", "ota.cli", "script-check",
                               "--script-dir", bad, "--config-root", cfg],
-                             cwd=ROOT, capture_output=True, text=True, timeout=120)
+                             cwd=ROOT, capture_output=True, encoding='utf-8', timeout=120)
         check(out.returncode == 1 and "缺少脚本入口" in out.stdout,
               "CLI 对同一目录给出相同结论", out.stdout.strip().splitlines()[:1])
 

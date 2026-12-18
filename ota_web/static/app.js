@@ -15,12 +15,13 @@ var S = {
 
 var PAGES = {
   dash: ["仪表盘", "全局状态、级联视图与最近活动"],
+  devices: ["设备清单", "按实例查看目标的活跃状态、版本与升级进度"],
   instances: ["实例", "同类型设备共享的 OTA 实例、策略与成员"],
   archives: ["版本档", "已发布版本、兼容性与版本集解析"],
-  runs: ["切换单", "一次目标版本切换下的全部设备任务"],
+  runs: ["升级中心", "按实例查看升级切换单、进度与异常设备"],
   audit: ["审计", "哈希链事件、分页检索、导出与集中对账"],
   config: ["配置中心", "规则、类型模板、实例、版本档与脚本集的查看与编辑"],
-  ops: ["运行监控", "实例锁、任务租约、可调度任务与子节点心跳"],
+  ops: ["节点与运行监控", "远程预检、任务回执与执行状态"],
   system: ["系统能力", "错误码目录、插件 / 传输 / 通知与执行器状态"],
   bundle: ["迁移包", "实例定义打包、逐文件校验与导入"],
   simulation: ["模拟控制台", "确定性虚拟时钟与离散事件场景"]
@@ -34,6 +35,7 @@ var BADGE = {
 };
 
 var EVENT_LABEL = {
+  campaign_unmatched: "未匹配的下级回执", campaign_received: "收到升级请求", campaign_result: "升级请求回执",
   run_created: "创建切换单", run_approved: "审批通过", run_rejected: "审批拒绝",
   run_closed: "切换单关闭", run_aborted: "切换单中止", task_success: "任务成功",
   task_failed: "任务失败", task_retry: "任务重试", task_timeout: "任务超时",
@@ -41,7 +43,11 @@ var EVENT_LABEL = {
   precheck_rejected: "前置校验拒绝", progress_reported: "进度上报",
   late_result_dropped: "迟到帧丢弃", duplicate_dropped: "幂等帧丢弃",
   stale_result_dropped: "旧帧丢弃", target_pointer_advanced: "版本指针推进",
-  instance_unlocked: "实例解锁", instance_created: "实例创建",
+  device_activity: "设备活跃状态变化", device_probe_failed: "设备探测失败",
+  control_uncertain: "等待核实控制结果", program_stopped: "程序已停止",
+  instance_checked: "实例接入检查", field_hold: "保留现场资源", field_resolved: "现场核实完成", field_query: "复查现场", field_observed: "复查结果",
+  program_call: "调用程序", control_requested: "提交控制请求", program_hook: "执行回调",
+  program_started: "开始执行脚本集", instance_unlocked: "实例解锁", instance_created: "实例创建",
   instance_registered: "实例注册", instance_update_rejected: "实例更新被拒",
   archive_published: "版本档发布", versions_gc: "版本回收",
   config_reloaded: "配置重载", config_saved: "配置保存",
@@ -358,6 +364,7 @@ function go(view, skipHistory) {
   window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
   renderView(view);
   if (view === "config" && !S.plan) loadConfig();
+  if (view === "bundle" && S.meta) refresh({ silent: true });
 }
 
 /* 每页顶部的引导条。
@@ -370,7 +377,7 @@ function go(view, skipHistory) {
 function introBar(view) {
   var it = (T.VIEW_INTRO || {})[view];
   if (!it) return "";
-  var collapsed = localStorage.getItem("ota.intro." + view) === "off";
+  var collapsed = localStorage.getItem("ota.intro." + view) !== "on";
   var steps = (it.steps || []).map(function (x, i) {
     return '<li><b>' + (i + 1) + "</b>" + esc(x) + "</li>";
   }).join("");
@@ -388,6 +395,7 @@ function introBar(view) {
 
 function renderView(view) {
   if (view === "dash") renderDash();
+  else if (view === "devices") loadDevices();
   else if (view === "instances") renderInstances();
   else if (view === "archives") renderArchives();
   else if (view === "runs") renderRuns();
@@ -435,13 +443,15 @@ async function refresh(opts) {
     // config/list 与 scripts，配置页会在下一次刷新后突然变成"没有文件"。
     // 末尾加上 template-schema：类型卡片要显示"勾了几个入口 / 共几个"，
     // 总数必须来自后端契约，不能在界面里写死 7。
-    var cfgJobs = (S.view === "config" || !S.plan) ? [api("config/plan"), api("config/list"),
+    // 新站点还没有规则文件，迁移包页面必须能独立完成首次导入。
+    var cfgJobs = (S.view === "config" || (!S.plan && S.view !== "bundle")) ? [api("config/plan"), api("config/list"),
       api("config/rules"), api("config/types"), api("config/manifests"), api("scripts"),
       api("config/template-schema")] : [];
     // 迁移包页要列出已有的包：让用户手打文件名是这一页最不友好的地方，
     // 而后端本来就有 bundle/list。只在迁移包页取，别的页面不多付一次请求。
     var bJobs = S.view === "bundle" ? [api("bundle/list")] : [];
-    var res = await Promise.all(jobs.concat(cfgJobs).concat(bJobs));
+    var res = await Promise.all(jobs.concat(cfgJobs).concat(bJobs).concat([api("holds")]));
+    S.holds = res.pop();
     S.meta = res[0]; S.overview = res[1]; S.instances = res[2]; S.archives = res[3];
     S.runs = res[4]; S.audit = res[5]; S.auditRecent = res[5];
     S.ops = res[6]; S.caps = res[7]; S.catalog = res[8];
@@ -476,6 +486,7 @@ function syncChrome() {
   // 每个有计数的页签都要在这里出现。漏一个的后果不是"少个数字"，而是同一页上
   // 仪表盘写"版本档 2"、侧边栏什么都不写 —— 两处对同一事实给了不同答案。
   var counts = {
+    devices: S.instances.reduce(function (n, i) { return n + i.device_selector.member_snapshot.length; }, 0),
     instances: S.instances.length,
     archives: S.archives.length,
     // 用总数，不能只数未关闭的：仪表盘 KPI 主数字是 `o.runs`（全部单量），
@@ -510,6 +521,120 @@ function kpi(label, value, foot, iconName, cls, text, goto) {
     // 所以含标签时按 HTML 透传，纯文本仍然转义。
     '</div><div class="kpi-value">' + esc(value) + '</div><div class="kpi-foot">' +
     (foot.indexOf("<") >= 0 ? foot : esc(foot)) + "</div></" + tag + ">";
+}
+
+var collapsedNodes = new Set();
+function inspectNode(index) {
+  var n = S.ops.nodes[index], path = n.path.join("/");
+  var h = '<div class="drawer-section"><h3>共享的实例与版本</h3>';
+  n.instances.forEach(function (x,j) {
+    h += '<div class="node-resource"><strong>' + esc(x.instance) + '</strong> · 目标 ' + esc(x.current) +
+      ' · 上报在线 ' + x.online + ' / ' + x.total + '<div class="sub">已发布 ' + esc(x.versions.join("、") || "无") + '</div>' +
+      (writable() && n.status === "ONLINE" && !x.locked ? '<button class="flow-link" data-action="remote-plan" data-node="' +
+        index + '" data-item="' + j + '">选择版本并预检</button>' : "") + '</div>';
+  });
+  if (!n.instances.length) h += '<p class="sub">该节点未提供本机实例清单。</p>';
+  h += '</div><div class="drawer-section"><h3>本节点及下级的最近请求</h3>';
+  var applied = new Set(S.ops.workspace.campaigns.map(function (x) {return x.check;}));
+  var rows = S.ops.workspace.campaigns.filter(function (x) {
+    return n.path.every(function (k,i) {return x.route[i] === k;});
+  }).slice(0,12);
+  rows.forEach(function (x) {
+    h += '<div class="node-resource">' + esc(x.route.join(" → ")) + ' · ' + esc(x.instance) + ' → ' + esc(x.version) +
+      '<div class="sub">' + esc(x.group) + ' · ' + esc(x.check === "preview" ? "预检" : "升级") +
+      ' · ' + esc(campaignLabel(x, applied)) +
+      ' · ' + esc(x.message || x.run_id || "") + '</div></div>';
+  });
+  openDrawer(path, "下级节点 · 最近一次上报", h + (rows.length ? "" : "暂无请求") + '</div>',
+    '<button class="btn" data-action="close-drawer">关闭</button>');
+}
+function executionSummary(c) {
+  var r = c.runtime;
+  if (!r) return {executor:c.executor ? "已配置程序目录" : "按实例配置", daemon:c.daemon ? "已接入" : "未接入"};
+  var observed = r.status === "ONLINE" || r.status === "ERROR";
+  var label = {ONLINE:"最近一轮正常",ERROR:"最近一轮异常",STOPPED:"已停止",STALE:"心跳超时",UNKNOWN:"暂无心跳"}[r.status];
+  var executor = c.automatic ? "已配置自动执行" : "未配置自动执行";
+  if (observed) executor += r.executor ? " · 本轮已加载执行器" : " · 本轮仅编排";
+  return {executor:executor, daemon:label + (r.observed ? " · " + fmtTime(r.observed * 1000) : "")};
+}
+function campaignLabel(x, applied) {
+  if (x.recovering) return "恢复后待核实";
+  var expired = x.expires <= Date.now() / 1000;
+  if (x.check === "preview") {
+    if (x.status === "REJECTED") return "预检拒绝";
+    if (applied.has(x.id)) return "已确认";
+    if (expired) return "预检已过期";
+    return x.status === "READY" ? "预检通过" : "等待预检";
+  }
+  if (x.status === "QUEUED") return expired ? "已过期，待核实回执" :
+    x.delivered ? "下级已接收，等待执行回执" : "等待下级领取";
+  return statusLabel(x.status) + (!x.done && x.status !== "RUNNING" ? " · 在途" : "");
+}
+function fleetOverview() {
+  var ops = S.ops || {}, nodes = ops.nodes || [], rollup = ops.cascade || {}, c = rollup.counts || {};
+  if (!nodes.length) return "";
+  var total = Object.values(c).reduce(function (a,b) { return a+b; },0);
+  var html = '<div class="card fleet"><div class="card-head"><h2>全网升级概览</h2>' + badge(rollup.status) +
+    '<div class="card-actions"><button class="btn btn-primary" data-tab="ops">跨节点升级</button></div></div><div class="card-body">' +
+    '<div class="fleet-metrics">' + [["最近任务", total],["成功",c.success],["执行中",c.running],["异常",rollup.issue_count]].map(function (pair) {
+      return '<div>' + pair[0] + '<strong>' + (pair[1] || 0) + '</strong></div>';
+    }).join("") + '</div><div class="fleet-track"><div style="width:' + (total ? c.success*100/total : 0) +
+    '%"></div></div><p class="sub">各实例最近一次切换单的任务数，含本机。心跳过期时保留最后上报值。</p>';
+  (rollup.issues || []).slice(0,3).forEach(function (issue) {
+    html += '<div class="fleet-issue"><strong>' + esc(issue.device_id || issue.code) + '</strong> · ' +
+      esc(issue.message) + '<div class="sub">' + esc(issue.path.concat([issue.instance_id,issue.code]).filter(Boolean).join(" / ")) + '</div></div>';
+  });
+  html += '<div class="fleet-root">' + esc(S.meta.node) + ' · 下级节点及已共享实例</div>';
+  nodes.forEach(function (n,i) {
+    var active = n.status === "ONLINE";
+    var pathKey = n.path.join("/");
+    html += '<details class="fleet-branch" data-branch="' + esc(pathKey) + '" ' +
+      (collapsedNodes.has(pathKey) ? "" : "open") + ' style="margin-left:' + Math.min(n.path.length-1,6)*18 + 'px"><summary><strong>' +
+      esc(n.path.join(" → ")) + '</strong> ' + badge(active ? "SUCCESS" : "UNKNOWN",
+      ({ONLINE:"在线",STALE:"心跳过期",MISSING:"未上报",UNKNOWN:"未共享目录"})[n.status]) +
+      ' <span class="sub">共享 ' + n.instances.length + ' 个实例</span></summary>' +
+      '<button class="flow-link" data-action="node-inspect" data-node="' + i + '">节点详情与远程记录</button>';
+    n.instances.forEach(function (x,j) {
+      var issue = (rollup.issues || []).find(function (a) {return a.instance_id === x.instance && a.path.slice(1).join("/") === n.path.join("/");});
+      html += '<div class="fleet-entry"><b>' + esc(x.instance) + '</b><span>目标 ' + esc(x.current) +
+        '</span><span>' + (active ? "在线 " : "上次在线 ") + x.online + ' / ' + x.total + '</span>' +
+        '<span class="need">' + esc(issue ? issue.code : x.locked ? "执行中" : "") + '</span>' +
+        (writable() ? '<button class="btn btn-sm" data-action="remote-plan" data-node="' + i + '" data-item="' + j + '"' +
+        (!active || x.locked ? " disabled" : "") + '>选择版本</button>' : "") + '</div>';
+    });
+    html += '</details>';
+  });
+  return html + '</div></div><div class="fleet-root">本节点 · ' + esc(S.meta.node) + '</div>';
+}
+function campaignChoices() {
+  var nodes = (S.ops || {}).nodes || [];
+  function fill(id, values) {
+    $(id).innerHTML = values.map(function (v) {return '<option value="' + esc(v) + '"></option>';}).join("");
+  }
+  function update() {
+    var node = nodes.find(function (n) {return n.path.join("/") === $("cp-route").value;});
+    var items = node ? node.instances : [];
+    var item = items.find(function (x) {return x.instance === $("cp-inst").value;});
+    fill("cp-instances",items.map(function (x) {return x.instance;}));
+    fill("cp-versions",item ? item.versions : []);
+    $("cp-scope").textContent = item ? "最近上报 · 目标 " + item.current + " · 在线 " + item.online + " / " + item.total +
+      (node.status === "STALE" ? " · 心跳已过期" : "") + (item.locked ? " · 实例已锁定" : "") :
+      "从已共享的下级目录选择，或手动填写路径、实例和版本。";
+  }
+  fill("cp-routes",nodes.map(function (n) {return n.path.join("/");}));
+  $("cp-route").oninput = function () { $("cp-inst").value = $("cp-ver").value = ""; update(); };
+  $("cp-inst").oninput = function () { $("cp-ver").value = ""; update(); };
+  update();
+}
+function remotePlan(node, item) {
+  var n = S.ops.nodes[node], x = n.instances[item];
+  go("ops");
+  $("cp-route").value = n.path.join("/");
+  $("cp-inst").value = x.instance;
+  $("cp-group").value = "batch-" + Date.now();
+  campaignChoices();
+  $("cp-ver").scrollIntoView({block:"center"});
+  $("cp-ver").focus();
 }
 
 function renderDash() {
@@ -552,7 +677,14 @@ function renderDash() {
     '<div class="card-body">' + auditTimeline(8) + "</div></div>";
   h += '<div class="stack">' + healthCard(o) + quickCard() + "</div>";
   h += "</div>";
-  $("v-dash").innerHTML = h;
+  $("v-dash").innerHTML = fleetOverview() + h;
+  document.querySelectorAll("[data-branch]").forEach(function (el) {
+    el.ontoggle = function () {
+      if (!el.isConnected) return;
+      if (el.open) collapsedNodes.delete(el.dataset.branch);
+      else collapsedNodes.add(el.dataset.branch);
+    };
+  });
 }
 
 function quickCard() {
@@ -579,7 +711,7 @@ function healthCard(o) {
     "<dt>审计链</dt><dd>" + (o.chain_valid ? badge("SUCCESS", "有效") : badge("FAILED", "异常")) + "</dd>" +
     "<dt>节点</dt><dd>" + esc(m.node || "—") + " · 级别 " + esc(m.level == null ? "—" : m.level) + "</dd>" +
     "<dt>写模式</dt><dd>" + (m.writable ? badge("RUNNING", "可写") : badge("PENDING", "只读")) + "</dd>" +
-    "<dt>执行器</dt><dd>" + ((S.caps || {}).executor ? "已启用" : "未启用（仅编排）") + "</dd>" +
+    "<dt>执行器</dt><dd>" + esc(executionSummary(S.caps || {}).executor) + "</dd>" +
     "</dl>";
   if (kids.length) {
     h += '<div class="section-title" style="margin-top:16px">子节点视图</div><div class="chip-row">';
@@ -684,6 +816,59 @@ function runTable(runs, compact) {
   return h + "</tbody></table></div>";
 }
 
+function checkInstanceModal(id) {
+  var inst = S.instances.find(function (i) { return i.instance_id === id; });
+  openModal({title: "实例接入检查 · " + id,
+    body: '<select class="select" id="check-device"><option value="">全部启用目标</option>' +
+      inst.device_selector.member_snapshot.map(function (key) {
+        return '<option value="' + esc(key) + '">' + esc(key) + '</option>';
+      }).join("") + '</select><p>配置检查会合并目标参数并校验入口和依赖文件。真实自检会启动程序，请仅在支持 selftest 的测试环境使用。</p>' +
+      '<pre id="check-results" role="status"></pre>',
+    foot: '<button class="btn" id="check-invoke">真实自检</button><button class="btn btn-primary" id="check-static">检查配置</button>'});
+  var output = $("check-results"), buttons = [$("check-static"), $("check-invoke")];
+  async function check(invoke) {
+    buttons.forEach(function (b) { b.disabled = true; });
+    output.textContent = "正在检查…";
+    try {
+      var results = await api("instance-check", {instance_id:id, operator:operator(), device_id:$("check-device").value, invoke:invoke});
+      output.textContent = results.map(function (row) {
+        return row.device_id + " · " + (row.ok ? "通过" : row.errors.join(" / "));
+      }).join("\n");
+    } catch (e) { output.textContent = e.message; }
+    finally { buttons.forEach(function (b) { b.disabled = false; }); }
+  }
+  buttons[0].onclick = function () { check(false); };
+  buttons[1].onclick = function () { check(true); };
+}
+
+function reviewField(tid) {
+  var run = S.current, task = run.tasks.find(function (t) { return t.task_id === tid; });
+  var query = (run.program_snapshot.auxiliary || {}).query;
+  openModal({title: "现场核实 · " + task.device_id,
+    body: '<p>复查只查询原操作。确认现场操作已结束后，填写依据再释放资源。历史任务和目标版本指针保持原值。</p>' +
+      '<div class="field"><label>处置结果</label><select class="select" id="field-decision"><option value="">请选择</option>' +
+      '<option value="stopped">已停止</option><option value="failed">已失败</option><option value="success">已完成并验收</option></select></div>' +
+      '<div class="field"><label>现场版本（验收时填写）</label><input class="input" id="field-version"></div>' +
+      '<div class="field"><label>核实依据</label><textarea class="textarea" id="field-note"></textarea></div>',
+    foot: (query ? '<button class="btn" id="field-query">按原编号复查</button>' : "") +
+      '<button class="btn btn-danger" id="field-confirm">确认并解除占用</button>'});
+  async function submit(decision) {
+    try {
+      var result = await api("runs/" + encodeURIComponent(run.run_id) + "/reconcile", {
+        task_id: tid, operation_id: task.execution.id, operator: operator(), decision: decision,
+        version: $("field-version").value.trim(), evidence: $("field-note").value.trim()
+      });
+      closeModal();
+      toast("ok", decision === "query" ? "复查完成，保留资源" : "已记录并解除占用", result.status || task.device_id);
+      S.holds = await api("holds");
+      await refresh({silent:true});
+      await openRun(run.run_id);
+    } catch (e) { toast("err", "处置失败", e.message); }
+  }
+  if (query) $("field-query").onclick = function () { submit("query"); };
+  $("field-confirm").onclick = function () { submit($("field-decision").value); };
+}
+
 function detail(id) { return openRun(id); }
 
 async function openRun(id, silent) {
@@ -756,6 +941,37 @@ function renderRunDrawer(r, tl) {
   });
   body += "</tbody></table></div></div>";
 
+  var controls = (r.program_snapshot || {}).auxiliary || {};
+  (r.tasks || []).forEach(function (t) {
+    var s = t.execution || {};
+    if (s.resolution) {
+      body += '<div class="drawer-section"><strong>' + esc(t.device_id) + ' · 已核实</strong><p>' +
+        esc(s.resolution.actor + " · " + s.resolution.decision + " · " + s.resolution.evidence) + '</p></div>';
+    }
+    if ((S.holds || []).some(function (h) { return h.task_id === t.task_id; })) {
+      body += '<div class="drawer-section"><strong>' + esc(t.device_id) + ' · 现场结果待核实</strong><p>资源占用中 ' +
+        esc((t.resources || []).join(", ") || "当前设备") + '</p><p>' + esc(t.log_ref || t.error_code) + '</p>' +
+        (s.field_query ? '<p>最近复查 ' + esc(s.field_query.status + " " + (s.field_query.version || s.field_query.error || "")) + '</p>' : "") +
+        (writable() ? '<button class="btn" data-action="field-review" data-id="' + esc(t.task_id) + '">核实现场</button>' : "") + '</div>';
+    }
+    if (!s.phase || t.state !== "RUNNING") return;
+    var names = {query: "立即查询", pause: "暂停", resume: "恢复", cancel: "取消操作"};
+    var phases = {finishing: "正在收尾", waiting: "等待查询", paused: "已暂停", calling: "执行中", ready: "待执行"};
+    body += '<div class="drawer-section"><strong>' + esc(t.device_id) + ' · ' +
+      esc(phases[s.phase] || s.phase) + '</strong><p class="mono">' + esc(s.id) + '</p>';
+    if (s.uncertain) body += '<p>操作结果待核实，执行器将按原编号查询。</p>';
+    if (s.request) body += '<p>等待执行器处理 · ' + esc(names[s.request]) + '</p>';
+    else if (writable() && (s.phase === "waiting" || s.phase === "paused")) {
+      Object.keys(names).forEach(function (op) {
+        if (r.status === "ABORTED" && (op === "pause" || op === "resume")) return;
+        if (!controls[op] || (op === "pause" && s.phase === "paused") ||
+            (op === "resume" && s.phase !== "paused")) return;
+        body += '<button class="btn btn-sm" data-action="control" data-id="' + esc(r.run_id) +
+          '" data-task="' + esc(t.task_id) + '" data-operation="' + esc(s.id) + '" data-op="' + op + '">' + names[op] + '</button>';
+      });
+    }
+    body += '</div>';
+  });
   body += '<div class="drawer-section"><h3>事件时间线</h3>' +
     (tl && tl.events && tl.events.length ? timelineHtml(tl.events, 30)
       : '<p class="faint" style="font-size:11.5px">暂无该切换单的时间线事件。</p>') + "</div>";
@@ -768,9 +984,10 @@ function renderRunDrawer(r, tl) {
     }
     if (!r.closed) {
       foot += '<button class="btn" data-action="run" data-id="' + esc(r.run_id) + '" data-op="execute">执行可调度任务</button>';
-      foot += '<button class="btn btn-danger" data-action="run" data-id="' + esc(r.run_id) + '" data-op="abort">中止</button>';
+      if (r.status !== "ABORTED") foot += '<button class="btn btn-danger" data-action="run" data-id="' + esc(r.run_id) + '" data-op="abort">中止</button>';
     }
-    if (r.closed && (r.status === "DEGRADED" || r.status === "ABORTED")) {
+    if (r.closed && r.is_latest && !(S.holds || []).some(function (h) { return h.run_id === r.run_id; }) && (!r.program_snapshot || !r.program_snapshot.workflow || r.program_snapshot.workflow.rollback) &&
+        (r.status === "DEGRADED" || r.status === "ABORTED")) {
       foot += '<button class="btn btn-danger" data-action="run" data-id="' + esc(r.run_id) + '" data-op="rollback">人工确认回退</button>';
     }
     foot += '<button class="btn btn-ghost" data-action="run" data-id="' + esc(r.run_id) + '" data-op="tick">超时扫描</button>';
@@ -831,6 +1048,121 @@ function timelineHtml(events, limit) {
 }
 
 /* ---------- 实例 ---------- */
+var deviceInstance = "", deviceActivity = "", deviceRequest = 0, probingDevices = false;
+var activityLabels = {online:"在线", offline:"离线", stale:"已过期", unknown:"未知"};
+var monitorModes = {disabled:"关闭", manual:"手动探测", polling:"定时探测", push:"外部上报", hybrid:"探测与上报"};
+
+function monitorFields(m) {
+  var current = m.enabled === false ? "disabled" : (m.mode || "disabled");
+  function field(label, id, value, type) {
+    return '<div class="field"><label for="mon-' + id + '">' + label +
+      '</label><input class="input" id="mon-' + id + '" type="' + type + '" min="1" value="' + esc(value) + '"></div>';
+  }
+  return '<div class="field"><label for="mon-mode">设备监测</label><select class="select" id="mon-mode">' +
+    Object.keys(monitorModes).map(function (key) {
+      return '<option value="' + key + '"' + (key === current ? " selected" : "") + '>' + monitorModes[key] + '</option>';
+    }).join("") + '</select></div>' +
+    field("探测入口", "entry", m.entry || "probe", "text") +
+    field("每轮探测数量", "batch", m.batch_size || 1, "number") +
+    field("探测并发", "parallel", m.concurrency || 1, "number") +
+    field("探测间隔（秒）", "interval", m.interval_sec || 30, "number") +
+    field("探测超时（秒）", "timeout", m.timeout_sec || 5, "number") +
+    field("状态有效期（秒）", "stale", m.stale_after_sec || 90, "number") +
+    '<div class="field"><label class="check"><input type="checkbox" id="mon-pause"' +
+    (m.pause_during_upgrade === false ? "" : " checked") + '>升级期间暂停探测</label>' +
+    '<span class="sub">定时探测需要运行守护服务。</span></div>';
+}
+
+async function loadDevices() {
+  var request = ++deviceRequest, panel = $("v-devices");
+  try {
+    var rows = await api("devices");
+    if (request !== deviceRequest || S.view !== "devices") return;
+    var ids = Array.from(new Set(rows.map(function (r) { return r.instance_id; })));
+    if (!ids.includes(deviceInstance)) deviceInstance = "";
+    var scoped = rows.filter(function (r) { return !deviceInstance || r.instance_id === deviceInstance; });
+    var shown = scoped.filter(function (r) { if (deviceActivity === "different") return r.version_matches === false;
+      if (deviceActivity === "attention") return r.latest && ["WAIT_CONFIRM","REJECTED","FAILED","CANCELLED"].includes(r.latest.status);
+      return !deviceActivity || r.activity === deviceActivity; });
+    function option(key, label, selected) {
+      return '<option value="' + esc(key) + '"' + (key === selected ? ' selected' : '') + '>' + esc(label) + '</option>';
+    }
+    function time(ts) { return ts == null ? "—" : esc(fmtTime(new Date(ts * 1000).toISOString())); }
+    var available = shown.filter(function (r) { return r.can_probe; });
+    var h = '<div class="toolbar"><select class="select" aria-label="实例" id="device-scope"><option value="">全部实例</option>' +
+      ids.map(function (k) { return option(k, k, deviceInstance); }).join("") +
+      '</select><select class="select" aria-label="活跃状态" id="device-activity">' + option("", "全部状态 · " + scoped.length, deviceActivity) +
+      Object.keys(activityLabels).map(function (k) {
+        return option(k, activityLabels[k] + " · " + scoped.filter(function (r) { return r.activity === k; }).length, deviceActivity);
+      }).join("") + option("different", "版本不一致", deviceActivity) + option("attention", "任务异常", deviceActivity) +
+      '</select><button class="btn" id="devices-refresh">刷新清单</button>' +
+      (writable() && available.length ? '<button class="btn btn-primary" id="devices-probe"' + (probingDevices ? " disabled" : "") +
+       '>探测所列目标 · ' + available.length + '</button>' : "") + '</div>';
+    h += '<p class="sub">显示 ' + shown.length + ' 个目标。探测失败会保留最近一次有效结果，超过有效期后标记为已过期。</p>';
+    h += '<div class="table-wrap"><table><thead><tr><th>目标 / 实例</th><th>活跃状态</th><th>最近活跃</th><th>实测 / 实例目标</th>' +
+      '<th>健康 / 升级许可</th><th>最近任务</th><th>监测</th><th>操作</th></tr></thead><tbody>';
+    shown.forEach(function (r, index) {
+      var color = {online:"ok", offline:"err", stale:"warn", unknown:""}[r.activity];
+      h += '<tr><td><strong>' + esc(r.device_id) + '</strong>' + (r.enabled ? "" : " · 已停用或排除") +
+        '<div><button class="flow-link" data-action="open-inst" data-id="' + esc(r.instance_id) + '">' + esc(r.instance_id) + '</button></div></td><td><span class="badge ' + color + '">' + activityLabels[r.activity] +
+        '</span>' + (r.probe_error ? '<div class="sub">探测失败</div>' : "") +
+        '</td><td>' + time(r.last_seen_at) + '</td><td>' + esc(r.current_version || "未知") + ' / ' + esc(r.target_version || "—") +
+        '<div class="sub">' + (r.version_matches == null ? "待核实" : r.version_matches ? "一致" : '<span class="need">版本不一致</span>') + '</div></td><td>' +
+        esc(r.activity === "online" ? r.health || "未知" : "—") + ' / ' +
+        (r.upgrade_allowed == null ? "未知" : r.upgrade_allowed ? "允许" : "禁止") + '</td><td>' +
+        (r.run_id ? '<button class="btn btn-sm" data-open-run="' + esc(r.run_id) + '">' + esc(T.statusLabel(r.task_state)) +
+        (r.progress >= 0 ? " " + r.progress + "%" : "") + '</button>' : r.latest ?
+          '<button class="flow-link" data-open-run="' + esc(r.latest.run_id) + '">' + esc(r.latest.version) + " · " +
+          esc(T.statusLabel(r.latest.status)) + '</button><div class="sub">' + esc(r.latest.error || "") + '</div>' : "暂无任务") +
+        '</td><td>' + monitorModes[r.mode] + '</td><td class="nowrap"><button class="btn btn-sm" data-observation="' + index + '">详情</button> ' +
+        (writable() && r.can_probe ? '<button class="btn btn-sm" data-probe="' + index + '"' + (probingDevices ? " disabled" : "") + '>探测</button>' : "") +
+        '</td></tr>';
+    });
+    if ((S.holds || []).length) {
+      h = '<div class="drawer-section"><strong>待核实的现场操作</strong> ' + S.holds.map(function (item) {
+        return '<button class="btn btn-sm" data-open-run="' + esc(item.run_id) + '">' +
+          esc(item.device_id + " · " + (item.resources.join(", ") || "设备占用")) + '</button>';
+      }).join(" ") + '</div>' + h;
+    }
+    panel.innerHTML = h + '</tbody></table></div>' + (!shown.length ? '<p class="faint">当前条件下没有目标。</p>' : "");
+    $("device-scope").onchange = function () { deviceInstance = this.value; loadDevices(); };
+    $("device-activity").onchange = function () { deviceActivity = this.value; loadDevices(); };
+    $("devices-refresh").onclick = loadDevices;
+    if ($("devices-probe")) $("devices-probe").onclick = function () { probeDevices(available); };
+    panel.querySelectorAll("[data-probe]").forEach(function (b) {
+      b.onclick = function () { probeDevices([shown[b.dataset.probe]]); };
+    });
+    panel.querySelectorAll("[data-observation]").forEach(function (b) {
+      b.onclick = function () {
+        var r = shown[b.dataset.observation];
+        openDrawer(r.device_id, r.instance_id, '<dl class="kv-grid"><dt>版本采集</dt><dd>' + time(r.version_at) +
+          '</dd><dt>最近任务更新</dt><dd>' + time(r.latest && r.latest.updated) +
+          '</dd><dt>最近有效状态</dt><dd>' + time(r.observed_at) +
+          '</dd><dt>来源</dt><dd>' + (r.source === "probe" ? "探测" : r.source === "push" ? "上报" : "—") +
+          '</dd><dt>最近探测</dt><dd>' + time(r.last_probe_at) + '</dd><dt>最近上报</dt><dd>' + time(r.last_report_at) +
+          '</dd><dt>探测错误</dt><dd>' + esc(r.probe_error || "—") + '</dd></dl><pre>' +
+          esc(JSON.stringify(r.attributes || {}, null, 2)) + '</pre>', '<button class="btn" data-action="close-drawer">关闭</button>');
+      };
+    });
+  } catch (e) { toast("err", "读取设备清单失败", e.message); }
+}
+
+async function probeDevices(rows) {
+  if (probingDevices) return;
+  probingDevices = true;
+  var ok = 0, busy = 0, failed = 0;
+  document.querySelectorAll("[data-probe],#devices-probe").forEach(function (b) { b.disabled = true; });
+  try {
+    for (var r of rows) {
+      try {
+        var res = await api("devices/probe", {instance_id:r.instance_id, device_id:r.device_id, operator:operator()});
+        if (res.result === "busy") busy++; else if (res.result === "ok") ok++; else failed++;
+      } catch (e) { failed++; }
+    }
+    toast(failed ? "err" : "ok", "设备探测结束", "成功 " + ok + " · 忙碌 " + busy + " · 失败 " + failed);
+  } finally { probingDevices = false; loadDevices(); }
+}
+
 function renderInstances() {
   var h = '<div class="toolbar">' +
     '<div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
@@ -930,12 +1262,22 @@ function openInstance(id) {
     "<dt>默认灰度</dt><dd>" + esc(st.default_rollout_mode || "all") + "</dd>" +
     "<dt>审批</dt><dd>" + (st.require_approval ? "需要 · 级别 " + esc(st.approval_level || 1) : "不需要") + "</dd>" +
     "</dl></div>";
+  if (writable()) body += '<button class="btn btn-sm" data-action="instance-check" data-id="' + esc(id) + '">实例接入检查</button> ';
+  body += '<button class="btn btn-sm" data-action="device-list" data-id="' + esc(id) + '">查看设备活跃状态</button>';
+  body += ' <button class="btn btn-sm" data-action="series" data-id="' + esc(i.target_version_ptr.version_set) + '">关联版本档</button>';
   body += '<div class="drawer-section"><h3>成员（' + ((ds.member_snapshot || []).length) + " 台）</h3>" +
     (((ds.member_snapshot || []).length) ? '<div class="chip-row">' +
       ds.member_snapshot.map(function (d) { return '<span class="chip">' + esc(d) + "</span>"; }).join("") + "</div>" +
       '<p class="faint" style="font-size:11px;margin-top:8px">快照于 ' + esc(ds.captured_at || "—") +
       "；排除 " + esc((ds.exclude_device_ids || []).join(", ") || "无") + "</p>"
       : '<p class="faint">成员为空；建单会被拒绝。</p>') + "</div>";
+  if ((i.targets || []).length) {
+    body += '<div class="drawer-section"><h3>执行目标</h3>' + i.targets.map(function (row) {
+      var enabled = row.enabled !== false && !(ds.exclude_device_ids || []).includes(row.id);
+      return '<p>' + esc(row.id) + (enabled ? "" : " · 已停用或排除") +
+        (row.resources ? " · 资源 " + esc(row.resources.join(", ")) : "") + '</p>';
+    }).join("") + '</div>';
+  }
   body += '<div class="drawer-section"><h3>最近切换单</h3>' +
     (related.length ? runTable(related, true) : '<p class="faint" style="font-size:11.5px">该实例暂无切换单。</p>') + "</div>";
   var foot = "";
@@ -953,6 +1295,281 @@ var TYPE_FIELDS = {
   mcu_firmware: "robot-mcu-v2", linux_package: "robot-mcu-v2",
   device_driver: "robot-mcu-v2", kernel: "robot-mcu-v2"
 };
+var programActions = {query: "查询", pause: "暂停", resume: "恢复", cancel: "取消",
+                      on_failure: "失败回调", finalize: "收尾回调"};
+
+function programFields(program) {
+  var h = '<div class="field full"><strong>实例流程 · 协议 2.0</strong>' +
+    '<div class="sub">按调用顺序填写入口名，用逗号分隔。留空继承程序集。异步控制需要启用查询。</div></div>' +
+    '<div class="field"><label for="flow-switch">升级步骤</label><input class="input" id="flow-switch" placeholder="继承"></div>' +
+    '<div class="field"><label for="flow-rollback">回退步骤</label><input class="input" id="flow-rollback" placeholder="继承">' +
+    '<label class="check"><input type="checkbox" id="disable-rollback">关闭回退</label></div>';
+  Object.keys(programActions).forEach(function (key) {
+    h += '<div class="field"><label for="entry-' + key + '">' + programActions[key] + '</label>' +
+      '<select class="select" id="entry-' + key + '"><option value="">继承</option>' +
+      '<option value="off">关闭</option><option value="on">启用 ' + key + '</option></select></div>';
+  });
+  return h + '<div class="field full"><details><summary>高级 JSON · 自定义映射、参数与查询策略</summary>' +
+    '<textarea class="textarea" id="f-program" rows="7" aria-label="实例流程覆盖">' +
+    esc(JSON.stringify(program, null, 2)) + '</textarea></details>' +
+    '<div id="entry-palette" class="flow-actions"></div>' +
+    '<button type="button" class="btn" id="preview-program">预览生效流程</button>' +
+    '<div class="sub" role="status" id="program-preview" style="white-space:pre-wrap;overflow-wrap:anywhere"></div></div>';
+}
+
+function readProgram() {
+  var p = JSON.parse($("f-program").value.trim() || "{}");
+  function object(v) { return v && typeof v === "object" && !Array.isArray(v); }
+  if (!object(p)) throw new Error("实例流程覆盖必须是 JSON 对象");
+  ["workflow", "controls", "hooks"].forEach(function (key) {
+    if (key in p && !object(p[key])) throw new Error(key + " 必须是对象");
+  });
+  ["switch", "rollback"].forEach(function (key) {
+    var steps = (p.workflow || {})[key];
+    if (steps !== undefined && (!Array.isArray(steps) || (!steps.length && key === "switch") ||
+        !steps.every(function (name) { return typeof name === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name); })))
+      throw new Error(key + " 需要有效的入口名列表");
+  });
+  return p;
+}
+
+function parameterControls(schema, area, target) {
+  var parent = area.parentElement;
+  var old = parent.querySelector(".schema-inputs");
+  if (old) old.remove();
+  var box = document.createElement("div");
+  box.className = "schema-inputs form-grid";
+  function values() {
+    var src = target ? JSON.parse(area.value || "{}") : readProgram().parameters || {};
+    if (!src || typeof src !== "object" || Array.isArray(src)) throw new Error("参数需要 JSON 对象");
+    return src;
+  }
+  var initial = values();
+  Object.keys(schema).forEach(function (key) {
+    var rule = schema[key];
+    if ((rule.scope === "target") !== target) return;
+    var label = document.createElement("label");
+    label.className = "field";
+    label.textContent = (rule.title || key) + (rule.required ? " *" : "");
+    var options = rule.enum || (rule.type === "boolean" ? [true, false] : null);
+    var input = document.createElement(options ? "select" : "input");
+    input.className = options ? "select" : "input";
+    input.dataset.param = key;
+    if (options) {
+      input.add(new Option("继承", ""));
+      options.forEach(function (v) { input.add(new Option(String(v), JSON.stringify(v))); });
+    }
+    var plain = rule.type === "string" && !options;
+    if (Object.prototype.hasOwnProperty.call(initial, key))
+      input.value = plain ? initial[key] : JSON.stringify(initial[key]);
+    input.placeholder = rule.default === undefined ? "继承" : "默认 " + JSON.stringify(rule.default);
+    input.onchange = function () {
+      try {
+        var obj = values();
+        if (input.value === "") delete obj[key];
+        else Object.defineProperty(obj, key, {value: plain ? input.value : JSON.parse(input.value),
+          enumerable: true, configurable: true});
+        var p = target ? obj : Object.assign(readProgram(), {parameters:obj});
+        area.value = JSON.stringify(p, null, 2);
+        if (!target) area.dispatchEvent(new Event("input"));
+        $("program-preview").textContent = "参数已修改，重新预览可检查生效流程。";
+      } catch (e) { toast("err", "参数无效", e.message); }
+    };
+    label.appendChild(input);
+    box.appendChild(label);
+  });
+  if (box.children.length) {
+    area.insertAdjacentElement("afterend", box);
+    area.oninput = target ? function () { box.remove(); } : area.oninput;
+  }
+}
+
+function setupProgram() {
+  var json = $("f-program"), output = $("program-preview"), revision = 0;
+  function invalidate() { revision++; output.textContent = ""; }
+  function group(key) { return key === "on_failure" || key === "finalize" ? "hooks" : "controls"; }
+  function render() {
+    invalidate();
+    try {
+      var p = readProgram(), flows = p.workflow || {};
+      $("flow-switch").value = (flows.switch || []).join(", ");
+      $("flow-rollback").value = (flows.rollback || []).join(", ");
+      $("disable-rollback").checked = $("flow-rollback").disabled = !!flows.rollback && !flows.rollback.length;
+      Object.keys(programActions).forEach(function (key) {
+        var el = $("entry-" + key), value = (p[group(key)] || {})[key];
+        el.options.length = 3;
+        if (value !== undefined && value !== false && value !== key) el.add(new Option("映射到 " + value, "custom"));
+        el.value = value === false ? "off" : value === key ? "on" : value === undefined ? "" : "custom";
+      });
+    } catch (e) { output.textContent = e.message; }
+  }
+  function update(section, key, value) {
+    invalidate();
+    try {
+      var p = readProgram(), obj = p[section] || {};
+      if (value === undefined) delete obj[key];
+      else obj[key] = value;
+      if (Object.keys(obj).length) p[section] = obj;
+      else delete p[section];
+      json.value = JSON.stringify(p, null, 2);
+      render();
+    } catch (e) { output.textContent = e.message; }
+  }
+  function flow(key) {
+    var steps = splitList($("flow-" + key).value);
+    update("workflow", key, key === "rollback" && $("disable-rollback").checked ? [] : steps.length ? steps : undefined);
+  }
+  ["switch", "rollback"].forEach(function (key) {
+    $("flow-" + key).onchange = function () { flow(key); };
+    $("flow-" + key).oninput = invalidate;
+  });
+  $("disable-rollback").onchange = function () { flow("rollback"); };
+  Object.keys(programActions).forEach(function (key) {
+    $("entry-" + key).onchange = function () {
+      update(group(key), key, this.value === "off" ? false : this.value === "on" ? key : undefined);
+    };
+  });
+  json.oninput = render;
+  $("f-dir").oninput = function () {
+    invalidate();
+    $("entry-palette").innerHTML = "";
+    document.querySelectorAll("#modal-body .schema-inputs").forEach(function (el) {el.remove();});
+  };
+  $("f-dir").onchange = function () {if (this.value.trim()) $("preview-program").click();};
+  $("preview-program").onclick = async function () {
+    var request = ++revision;
+    output.textContent = "正在校验入口文件…";
+    try {
+      var spec = await api("config/program-preview", {script_dir: $("f-dir").value.trim(), program: readProgram()});
+      if (request !== revision || json !== $("f-program")) return;
+      if (!spec.workflow) { output.textContent = "程序集采用同步协议，按原有入口配置执行。"; return; }
+      var palette = $("entry-palette");
+      palette.innerHTML = '<label>可用入口<select class="select" id="entry-choice">' +
+        (spec.available || Object.keys(spec.files)).map(function (k) {return '<option>' + esc(k) + '</option>';}).join("") +
+        '</select></label>';
+      ["switch","rollback"].forEach(function (key) {
+        var btn = document.createElement("button");
+        btn.className = "btn btn-sm";
+        btn.type = "button";
+        btn.textContent = key === "switch" ? "追加到升级" : "追加到回退";
+        btn.onclick = function () {
+          var steps = splitList($("flow-" + key).value);
+          if (!steps.length) steps = (spec.workflow[key] || []).slice();
+          steps.push($("entry-choice").value);
+          if (key === "rollback") $("disable-rollback").checked = false;
+          $("flow-" + key).value = steps.join(", ");
+          flow(key);
+          $("preview-program").click();
+        };
+        palette.appendChild(btn);
+        $("flow-" + key).placeholder = "继承 · " + (spec.workflow[key] || []).join(", ");
+      });
+      parameterControls(spec.schema || {}, json, false);
+      document.querySelectorAll(".target-row textarea").forEach(function (area) {
+        parameterControls(spec.schema || {}, area, true);
+      });
+      function describe(name) { return name + " (" + spec.files[name].file + ")"; }
+      var lines = ["升级 · " + spec.workflow.switch.map(describe).join(" → "),
+                   "回退 · " + (spec.workflow.rollback || []).map(describe).join(" → ")];
+      if (!spec.workflow.rollback) lines[1] += "关闭";
+      Object.keys(spec.auxiliary).forEach(function (key) {
+        lines.push(programActions[key] + " · " + describe(spec.auxiliary[key]));
+      });
+      if (spec.auxiliary.query) lines.push("查询间隔 " + spec.interval + " 秒，每步最多 " + spec.max_queries + " 次");
+      if (Object.keys(spec.schema || {}).length) {
+        json.parentElement.open = true;
+        lines.push("程序集参数已加载，可直接编辑或使用 JSON。");
+      }
+      lines.push("已核对依赖文件 " + Object.keys(spec.dependencies || {}).length + " 个");
+      output.textContent = lines.join("\n");
+    } catch (e) { if (request === revision) output.textContent = e.message; }
+  };
+  render();
+  if ($("f-dir").value.trim()) $("preview-program").click();
+}
+
+function targetFields(inst, ds) {
+  return '<div class="field full"><label>执行目标</label>' +
+    '<select class="select" id="target-mode"><option value="ids">成员 ID 列表</option>' +
+    '<option value="rows"' + ((inst.targets || []).length ? ' selected' : '') + '>逐目标配置</option>' +
+    '<option value="local">单个本地目标</option></select>' +
+    '<div id="target-ids"><input class="input" id="f-members" value="' +
+    esc((ds.member_snapshot || []).join(", ")) + '" placeholder="DEV-001, DEV-002"></div>' +
+    '<div id="target-editor" hidden><div class="sub">每行一个目标。参数填写 JSON 对象，共享资源用逗号分隔。同名资源互斥。</div>' +
+    '<div id="target-rows"></div><button type="button" class="btn btn-sm" id="add-target">添加目标</button>' +
+    '<details><summary>批量追加 JSON 数组</summary><textarea class="textarea" id="target-batch" rows="4" ' +
+    'placeholder=\'[{"id":"A","parameters":{"address":1},"resources":["bus-A"]}]\'></textarea>' +
+    '<button type="button" class="btn btn-sm" id="import-targets">追加到列表</button></details></div>' +
+    '<div class="sub" id="target-count" role="status"></div></div>';
+}
+
+function readTargets() {
+  return Array.from($("target-rows").children).map(function (row, index) {
+    var item = {id: row.querySelector(".target-id").value.trim()};
+    var params;
+    try { params = JSON.parse(row.querySelector("textarea").value.trim() || "{}"); }
+    catch (e) { throw new Error("第 " + (index + 1) + " 行参数 JSON 无效"); }
+    if (!params || Array.isArray(params) || typeof params !== "object") throw new Error("目标参数需要 JSON 对象");
+    if (Object.keys(params).length) item.parameters = params;
+    var keys = splitList(row.querySelector(".target-res").value);
+    if (keys.length) item.resources = keys;
+    if (!row.querySelector("input[type=checkbox]").checked) item.enabled = false;
+    return item;
+  });
+}
+
+function setupTargets(inst) {
+  var mode = $("target-mode"), rows = $("target-rows");
+  function count() {
+    var excluded = splitList($("f-exclude").value);
+    var ids = mode.value === "ids" ? splitList($("f-members").value) :
+      mode.value === "local" ? [$("f-id").value.trim() + "-local"] :
+      Array.from(rows.children).map(function (r) {
+        return r.querySelector("[type=checkbox]").checked && r.querySelector(".target-id").value.trim();
+      });
+    var active = ids.filter(function (id) { return id && excluded.indexOf(id) < 0; });
+    $("target-count").textContent = "已配置 " + ids.length + " 个目标，预计创建 " + active.length + " 个任务";
+  }
+  function add(item) {
+    var row = document.createElement("fieldset");
+    row.className = "target-row";
+    row.innerHTML = '<label><input type="checkbox" ' + (item.enabled === false ? "" : "checked") + '>启用</label>' +
+      '<input class="input target-id" aria-label="目标 ID" placeholder="目标 ID" value="' + esc(item.id || "") + '">' +
+      '<input class="input target-res" aria-label="共享资源" placeholder="共享资源（可选）" value="' +
+      esc((item.resources || []).join(", ")) + '">' +
+      '<button class="btn btn-sm" type="button">移除</button>' +
+      '<textarea class="textarea" rows="2" aria-label="目标参数">' + esc(JSON.stringify(item.parameters || {})) + '</textarea>';
+    row.querySelector("button").onclick = function () { row.remove(); count(); };
+    rows.appendChild(row);
+  }
+  mode.onchange = function () {
+    $("target-ids").hidden = mode.value !== "ids";
+    $("target-editor").hidden = mode.value !== "rows";
+    if (mode.value === "rows" && !rows.children.length)
+      splitList($("f-members").value).forEach(function (id) { add({id: id}); });
+    count();
+  };
+  $("add-target").onclick = function () { add({}); count(); };
+  $("import-targets").onclick = function () {
+    try {
+      var items = JSON.parse($("target-batch").value);
+      if (!Array.isArray(items) || !items.length || !items.every(function (i) {
+        return i && typeof i.id === "string" && i.id.trim() &&
+          Object.keys(i).every(function (key) { return ["id","parameters","resources","enabled"].includes(key); }) &&
+          (!("enabled" in i) || typeof i.enabled === "boolean") &&
+          (!("parameters" in i) || (i.parameters && typeof i.parameters === "object" && !Array.isArray(i.parameters))) &&
+          (!("resources" in i) || (Array.isArray(i.resources) && i.resources.every(function (v) { return typeof v === "string"; })));
+      })) throw new Error("请检查目标 ID、参数、资源和启用状态");
+      items.forEach(add);
+      $("target-batch").value = "";
+      count();
+    } catch (e) { toast("err", "追加失败", e.message); }
+  };
+  [rows, $("f-members"), $("f-exclude"), $("f-id")].forEach(function (el) { el.addEventListener("input", count); });
+  (inst.targets || []).forEach(add);
+  mode.onchange();
+}
+
 function instanceForm(inst) {
   inst = inst || {};
   var ds = inst.device_selector || {}, st = inst.strategy || {}, sr = inst.script_ref || {};
@@ -975,8 +1592,12 @@ function instanceForm(inst) {
     '<div class="field"><label>工件哈希</label><input class="input" id="f-hash" value="' + esc(ptr.artifact_hash || "") + '" placeholder="留空取版本档" ' + (editing ? "readonly" : "") + "></div>" +
     '<div class="field"><label>脚本集 ID</label><input class="input" id="f-scripts" value="' + esc(sr.script_set_id || ("scripts-" + (inst.type_id || "mcu") + "-v2")) + '"></div>' +
     '<div class="field"><label>脚本版本</label><input class="input" id="f-scriptver" value="' + esc(sr.script_version || "1.0.0") + '"></div>' +
-    '<div class="field full"><label>成员设备（逗号分隔）</label><input class="input" id="f-members" value="' +
-    esc((ds.member_snapshot || []).join(", ")) + '" placeholder="DEV-001, DEV-002"></div>' +
+    '<div class="field full"><label>程序目录（可选）</label><input class="input" id="f-dir" value="' + esc(sr.script_dir || "") + '"></div>' +
+    '<div class="field full"><label>脚本哈希</label><input class="input" id="f-script-hash" value="' +
+    esc(sr.script_hash == null ? "" : sr.script_hash) + '"></div>' +
+    programFields(sr.program || {}) +
+    targetFields(inst, ds) +
+    monitorFields(inst.monitoring || {}) +
     '<div class="field full"><label>排除设备（逗号分隔）</label><input class="input" id="f-exclude" value="' +
     esc((ds.exclude_device_ids || []).join(", ")) + '" placeholder="可选"></div>' +
     '<div class="field"><label>超时（秒）</label><input class="input" id="f-timeout" type="number" min="1" value="' + esc(st.timeout_sec || 60) + '"></div>' +
@@ -1005,6 +1626,8 @@ function newInstanceModal() {
       $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
     }
   });
+  setupProgram();
+  setupTargets({});
   $("save-inst").addEventListener("click", function () { saveInstance(false); });
 }
 
@@ -1018,14 +1641,17 @@ function editInstanceModal(id) {
       $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
     }
   });
-  $("save-inst").addEventListener("click", function () { saveInstance(true); });
+  setupProgram();
+  setupTargets(inst);
+  $("save-inst").addEventListener("click", function () { saveInstance(true, inst); });
 }
 
 function splitList(v) {
   return v.split(/[,，\n]/).map(function (x) { return x.trim(); }).filter(Boolean);
 }
 
-async function saveInstance(editing) {
+async function saveInstance(editing, inst) {
+  var ds = (inst || {}).device_selector || {}, sr = (inst || {}).script_ref || {};
   try {
     var payload = {
       instance_id: $("f-id").value.trim(),
@@ -1034,9 +1660,20 @@ async function saveInstance(editing) {
       version_set: $("f-vs").value.trim(),
       version: $("f-ver").value.trim(),
       artifact_hash: $("f-hash").value.trim(),
+      script_dir: $("f-dir").value.trim(),
+      program: readProgram(),
+      monitoring: {
+        batch_size: Number($("mon-batch").value), concurrency: Number($("mon-parallel").value),
+        mode: $("mon-mode").value, entry: $("mon-entry").value.trim(),
+        interval_sec: Number($("mon-interval").value), timeout_sec: Number($("mon-timeout").value),
+        stale_after_sec: Number($("mon-stale").value), pause_during_upgrade: $("mon-pause").checked
+      },
       script_set_id: $("f-scripts").value.trim(),
       script_version: $("f-scriptver").value.trim(),
-      script_hash: "sha256:ops-maintained",
+      script_hash: $("f-script-hash").value.trim(),
+      script_source: sr.source || "ops_maintained",
+      match_labels: ds.match_labels || {},
+      captured_at: ds.captured_at || "",
       member_snapshot: splitList($("f-members").value),
       exclude_device_ids: splitList($("f-exclude").value),
       strategy: {
@@ -1052,10 +1689,14 @@ async function saveInstance(editing) {
       operator: operator()
     };
     if (!payload.instance_id) throw new Error("实例 ID 不能为空");
-    if (!payload.member_snapshot.length) throw new Error("至少需要一个成员设备");
+    if ($("target-mode").value !== "ids") {
+      payload.targets = $("target-mode").value === "local" ? [{id: payload.instance_id + "-local"}] : readTargets();
+      delete payload.member_snapshot;
+      if (!payload.targets.length) throw new Error("请添加执行目标");
+    } else if (!payload.member_snapshot.length) throw new Error("至少需要一个成员设备");
     var r = await api("config/instances", payload);
     closeModal();
-    toast("ok", editing ? "实例已更新" : "实例已创建", r.instance_id + " · " + payload.member_snapshot.length + " 台设备");
+    toast("ok", editing ? "实例已更新" : "实例已创建", r.instance_id + " · " + r.device_selector.member_snapshot.length + " 个目标");
     await refresh({ silent: true });
     if (drawerOpen()) openInstance(r.instance_id);
   } catch (e) { toast("err", "保存失败", e.message); }
@@ -1094,6 +1735,14 @@ function renderArchives() {
   if (box) box.addEventListener("input", function () { S.filters.arch = box.value; renderArchiveRows(); });
   renderArchiveRows();
 }
+function seriesInstances(vs) {
+  return S.instances.filter(function (i) { return i.target_version_ptr.version_set === vs; });
+}
+function upgradeLink(inst, v) {
+  if (!writable()) return "";
+  return '<button class="btn btn-sm btn-primary" data-action="new-run" data-instance="' + esc(inst.instance_id) +
+    '" data-version="' + esc(v) + '"' + (inst.locked_by ? ' disabled' : '') + '>' + (inst.locked_by ? "已锁定" : "预览升级") + '</button>';
+}
 function renderArchiveRows() {
   var q = S.filters.arch.toLowerCase();
   var list = S.archives.filter(function (a) {
@@ -1115,9 +1764,14 @@ function renderArchiveRows() {
   list.forEach(function (a) { (groups[a.version_set_id] = groups[a.version_set_id] || []).push(a); });
   var h = "";
   Object.keys(groups).forEach(function (vs) {
-    var rows = groups[vs].slice().sort(function (a, b) { return String(b.version).localeCompare(String(a.version)); });
+    var linked = seriesInstances(vs);
+    var rows = groups[vs].slice().sort(function (a, b) { return String(b.version).localeCompare(String(a.version), undefined, {numeric:true}); });
     h += '<div class="card"><div class="card-head"><h2>' + esc(vs) + "</h2><span class=\"sub\">" +
-      rows.length + " 个版本</span></div><div class=\"card-body tight\"><div class=\"table-wrap\"><table><thead><tr>" +
+      rows.length + ' 个版本</span><div class="card-actions flow-actions">' + (linked.map(function (i) {
+        return '<button class="flow-link" data-action="open-inst" data-id="' + esc(i.instance_id) + '">' + esc(i.instance_id) +
+          '</button><button class="btn btn-sm" data-action="device-list" data-id="' + esc(i.instance_id) + '">' +
+          i.device_selector.member_snapshot.length + ' 个成员</button>';
+      }).join("") || '<span class="sub">暂无关联实例</span>') + '</div></div><div class="card-body tight"><div class="table-wrap"><table><thead><tr>' +
       // 列头一律写明单位或含义：原来「安全版本」显示一个 12、「工件」显示一个 1，
       // 两列都是裸数字，看的人不知道 12 是版本号还是补丁数，也不知道 1 是什么单位。
       "<th>版本</th><th>类型</th><th>兼容型号</th>" +
@@ -1140,11 +1794,54 @@ function renderArchiveRows() {
         '<td><span class="sub">' + esc((a.dependencies || []).join(", ") || "无") + "</span></td>" +
         "<td class=\"num\">" + (nArt || '<span class="faint">0</span>') + "</td>" +
         '<td><span class="hash" title="' + esc(a.manifest_hash) + '">' + esc(shortHash(a.manifest_hash)) + "</span></td>" +
-        '<td class="num"><button class="btn btn-sm" data-action="open-arch" data-id="' + esc(a.version_set_id + "/" + a.version) + '">详情</button></td></tr>';
+        '<td class="num nowrap">' + (linked.length === 1 ? upgradeLink(linked[0], a.version) : "") + ' <button class="btn btn-sm" data-action="open-arch" data-id="' + esc(a.version_set_id + "/" + a.version) + '">详情</button></td></tr>';
     });
     h += "</tbody></table></div></div></div>";
   });
   $("arch-rows").innerHTML = h;
+}
+function archiveInsights(a) {
+  var versions = S.archives.filter(function (x) { return x.version_set_id === a.version_set_id; })
+    .sort(function (x,y) {return String(x.version).localeCompare(String(y.version),undefined,{numeric:true});});
+  var previous = versions[versions.indexOf(a)-1];
+  var html = '<div class="drawer-section"><h3>发布说明</h3><p class="note-copy">' + esc(a.release_notes || "清单未填写发布说明") + '</p>';
+  if (previous) {
+    var oldFiles = new Map(previous.artifact_list.map(function (x) {return [x.name,x];}));
+    var changes = [];
+    a.artifact_list.forEach(function (x) {
+      var old = oldFiles.get(x.name);
+      if (!old) changes.push("新增 " + x.name);
+      else if (x.hash !== old.hash || x.size !== old.size) changes.push("变更 " + x.name);
+      oldFiles.delete(x.name);
+    });
+    oldFiles.forEach(function (x) {changes.push("移除 " + x.name);});
+    html += '<p>对比 ' + esc(previous.version) + ' · ' + esc(changes.join("、") || "制品摘要和大小相同") + '</p>';
+    if (a.security_version !== previous.security_version) html += '<p class="sub">防回滚序号 ' + esc(previous.security_version) + ' → ' + esc(a.security_version) + '</p>';
+  }
+  var ids = new Set(seriesInstances(a.version_set_id).map(function (i) {return i.instance_id;}));
+  var history = S.runs.filter(function (r) {return ids.has(r.instance_id) && r.target_version === a.version && r.closed &&
+    r.kind === "switch" && (!r.target_hash || r.target_hash === a.manifest_hash);});
+  var total = 0, good = 0;
+  history.forEach(function (r) {total += r.summary.total; good += r.summary.success;});
+  return html + '<h3>历史升级成功率</h3><p>' + (total ? (100*good/total).toFixed(1) + '% · ' + good + ' / ' + total +
+    ' 个任务 · ' + history.length + ' 张已关闭升级单' : "暂无已关闭的升级单") +
+    '</p><h3>版本集设备分布</h3><div id="version-spread" class="flow-actions">正在读取设备观测…</div></div>';
+}
+async function versionSpread(a) {
+  var box = $("version-spread");
+  if (!box) return;
+  try {
+    var ids = new Set(seriesInstances(a.version_set_id).map(function (i) {return i.instance_id;}));
+    var counts = new Map();
+    (await api("devices")).forEach(function (d) {
+      if (!ids.has(d.instance_id) || !d.enabled) return;
+      var v = d.version_matches == null ? "待核实" : d.current_version;
+      counts.set(v, (counts.get(v) || 0)+1);
+    });
+    box.innerHTML = Array.from(counts).map(function (pair) {
+      return '<span class="chip">' + esc(pair[0]) + ' · ' + pair[1] + ' 台</span>';
+    }).join("") || "没有启用的设备";
+  } catch (e) {box.textContent = e.message;}
 }
 function openArchive(key) {
   var parts = key.split("/");
@@ -1176,10 +1873,18 @@ function openArchive(key) {
     body += "</tbody></table></div>";
   } else { body += '<p class="faint">无工件</p>'; }
   body += "</div>";
-  openDrawer("版本 " + a.version, a.version_set_id + " · " + a.type_id, body,
+  body = '<div class="drawer-section"><h3>关联实例</h3>' + (seriesInstances(a.version_set_id).map(function (i) {
+    var last = S.runs.filter(function (r) {return r.instance_id === i.instance_id && r.target_version === a.version;}).pop();
+    return '<div class="flow-actions"><button class="flow-link" data-action="open-inst" data-id="' + esc(i.instance_id) + '">' + esc(i.instance_id) +
+      '</button> 目标 ' + esc(i.target_version_ptr.version) + ' · ' + esc(i.script_ref.script_set_id) +
+      ' <button class="btn btn-sm" data-action="device-list" data-id="' + esc(i.instance_id) + '">设备清单</button>' + upgradeLink(i,a.version) +
+      (last ? '<button class="flow-link" data-open-run="' + esc(last.run_id) + '">最近成功 ' + last.summary.success + ' / ' + last.summary.total + '</button>' : "") + '</div>';
+  }).join("") || "暂无关联实例") + '</div>' + body;
+  openDrawer("版本 " + a.version, a.version_set_id + " · " + a.type_id, archiveInsights(a) + body,
     '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>' +
     '<button class="btn btn-danger" data-action="delete-arch" data-id="' +
     esc(a.version_set_id + "/" + a.version) + '"' + (writable() ? "" : " disabled") + ">删除版本档</button>");
+  versionSpread(a);
 }
 
 function deleteArchive(key) {
@@ -1347,7 +2052,7 @@ function renderRunRows() {
   $("run-rows").innerHTML = runTable(list, false);
 }
 
-function createRun(instId) {
+function createRun(instId, preset) {
   var inst = S.instances.filter(function (i) { return i.instance_id === instId; })[0];
   if (!inst) { toast("err", "实例不存在", instId); return; }
   var vs = (inst.target_version_ptr || {}).version_set || "vs-robot-mcu";
@@ -1376,45 +2081,68 @@ function createRun(instId) {
     esc((st.default_rollout_mode && st.default_rollout_mode !== "all") ? 0.2 : 0.1) + '">' +
     '<div class="hint">0.1 = 一批里失败超过 10% 就不继续下一批；填 1 表示不因失败率停止</div></div>' +
     "</div>" +
-    '<label class="check" style="margin-top:4px"><input type="checkbox" id="cr-dry"> 仅创建不执行（创建后自动打开详情）</label>';
+    '<div id="cr-plan" class="plan-box" aria-live="polite">预览只检查编排条件，不会下发任务。</div>';
   openModal({
-    title: "创建切换单 · " + instId, wide: true, body: body,
-    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="do-run">创建</button>',
-    onOpen: function () {
-      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
-      $("cr-dry").checked = true;
-    }
+    title: "升级计划 · " + instId, wide: true, body: body,
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="do-run">检查并预览</button>'
   });
-  $("do-run").addEventListener("click", async function () {
+  if (preset) $("cr-ver").value = preset;
+  var btn = $("do-run"), plan = $("cr-plan"), ready = null, generation = 0;
+  function reset() {
+    generation++; ready = null; btn.disabled = false;
+    btn.textContent = "检查并预览";
+    plan.textContent = "预览只检查编排条件，不会下发任务。";
+  }
+  ["cr-ver","cr-op","cr-mode","cr-batch","cr-threshold"].forEach(function (key) { $(key).oninput = reset; });
+  btn.onclick = async function () {
+    var seq = generation;
     try {
-      var ver = $("cr-ver").value;
-      if (!ver) throw new Error("没有可用的目标版本");
-      var mode = $("cr-mode").value;
-      var batch = parseInt($("cr-batch").value, 10) || 0;
-      var rollout = { mode: mode, canary_count: mode === "canary" ? batch : 0,
-                      batch_size: mode === "all" ? 0 : batch,
-                      abort_threshold: parseFloat($("cr-threshold").value) || 0.1 };
-      var r = await api("runs", {
-        instance_id: instId, operator: $("cr-op").value.trim() || operator(),
-        target_version: ver, rollout: rollout
-      });
+      var ver = $("cr-ver").value, mode = $("cr-mode").value;
+      var batch = $("cr-batch").valueAsNumber, threshold = $("cr-threshold").valueAsNumber;
+      if (!ver) throw new Error("请选择已发布版本");
+      if (mode !== "all" && !(Number.isInteger(batch) && batch > 0)) throw new Error("每批台数应为正整数");
+      if (!(threshold >= 0 && threshold <= 1)) throw new Error("停止阈值应在 0 到 1 之间");
+      var request = {instance_id:instId, operator:$("cr-op").value.trim() || operator(), target_version:ver,
+        rollout:{mode:mode, canary_count:mode === "canary" ? batch : 0, batch_size:mode === "all" ? 0 : batch, abort_threshold:threshold}};
+      btn.disabled = true;
+      if (!ready || ready.key !== JSON.stringify(request)) {
+        var p = await api("runs/preview",request);
+        if (generation !== seq || btn !== $("do-run")) return;
+        var rows = p.targets, online = rows.filter(function (r) { return r.activity === "online"; }).length;
+        var denied = rows.filter(function (r) {return r.allowed === false;}).length;
+        plan.innerHTML = '<strong>' + esc(instId) + ' · ' + esc(p.current) + ' → ' + esc(ver) + '</strong>' +
+          '<p>共 ' + rows.length + ' 台 · 在线 ' + online + ' · 离线或待核实 ' + (rows.length-online) + ' · 上报禁止升级 ' + denied + '</p>' +
+          '<p>' + esc(inst.script_ref.script_set_id) + ' · 并发 ' + (p.concurrency || "不限") + ' · ' + p.waves.length + ' 个波次 · 首批 ' + p.waves[0] + ' 台</p>' +
+          '<details><summary>核对设备和升级许可</summary><div class="flow-scroll">' + rows.map(function (t) {
+            return '<div>' + esc(t.device) + ' · ' + esc(activityLabels[t.activity]) + ' · ' + (t.allowed == null ? "许可未知" : t.allowed ? "允许" : "禁止") + '</div>';
+          }).join("") + '</div></details><p class="need">以上目标均会建单。设备状态仅供参考，现场预检由程序执行。' +
+          (p.approval ? "审批通过后才可执行。" : "提交后执行器可立即领取。") + '</p>';
+        ready = {key:JSON.stringify(request), hash:p.target_hash, fingerprint:p.fingerprint};
+        btn.textContent = p.approval ? "提交审批" : "确认创建升级任务";
+        return;
+      }
+      request.target_hash = ready.hash;
+      request.preview_fingerprint = ready.fingerprint;
+      var r = await api("runs", request);
       closeModal();
       toast("ok", "切换单已创建", r.run_id);
       await refresh({ silent: true });
       go("runs", true);
       openRun(r.run_id);
-    } catch (e) { toast("err", "建单失败", e.message); }
-  });
+    } catch (e) {
+      if (generation === seq) { reset(); plan.textContent = e.message; toast("err", "请检查升级计划", e.message); }
+    } finally { btn.disabled = false; }
+  };
 }
 
 var OP_LABEL = { approve: "批准", reject: "拒绝", abort: "中止", execute: "执行",
                  rollback: "人工确认回退", tick: "超时扫描" };
 async function actRun(id, action, extra) {
-  var label = OP_LABEL[action] || action;
+  var label = action === "control" ? "提交控制请求" : OP_LABEL[action] || action;
   if (action === "abort" || action === "rollback" || action === "reject") {
     var ok = await confirmAction({
       title: label + "切换单", danger: action !== "tick", ok: label,
-      text: action === "abort" ? "中止会取消未启动任务并关闭切换单，不可恢复。"
+      text: action === "abort" ? "中止后不再启动新任务。已启用取消入口时，执行器将请求取消在途操作。所有任务到达终态后才会关闭切换单。"
         : action === "rollback" ? "将基于原切换单的 from_version 新建回退切换单。"
         : "拒绝审批会取消全部任务并关闭切换单。",
       detail: id
@@ -1629,7 +2357,7 @@ function checkScriptSet(sid, ver) {
 function selftestScriptSet(sid, ver) {
   openModal({
     title: "接入自检 · " + sid + "/" + ver, wide: true,
-    body: '<div id="stt-body" class="hint">正在真实起子进程跑七个入口，可能需要几十秒…</div>',
+    body: '<div id="stt-body" class="hint">正在调用脚本集入口，可能需要几十秒…</div>',
     foot: '<button class="btn" data-close="1">关闭</button>',
     onOpen: function () {
       $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
@@ -1642,7 +2370,7 @@ function selftestScriptSet(sid, ver) {
           // 早先把 status 直接塞进徽标：errors 为空 -> 绿徽标 + "FAILED" 文字，
           // 标题写"自检通过"、表格全是 FAILED，读起来像自相矛盾。
           var h = r.ok
-            ? '<div style="color:var(--ok);margin-bottom:4px">契约合规：七个入口的回传帧都符合协议</div>'
+            ? '<div style="color:var(--ok);margin-bottom:4px">已检查的入口回传符合协议</div>'
             : '<div style="color:var(--danger);margin-bottom:4px">契约不合规 ' +
               (r.errors || []).length + " 项</div>";
           h += '<p class="faint" style="font-size:11.5px;margin-bottom:10px">' +
@@ -2401,7 +3129,7 @@ function typeTemplateForm(t, sch) {
     esc(probe.timeout_sec || 60) + '"><div class="hint">设备重启类操作要留够时间</div></div></div></div>';
 
   h += '<div class="form-sec"><h3>允许的策略范围</h3>' +
-    "<p>实例上的超时/重试/并发只能落在这个区间内，<b>默认值必须落在区间里</b>。</p>";
+    "<p>模板默认值须在区间内。实例可单独设置超时、重试和并发，范围仅供参考。</p>";
   h += '<div class="rng">';
   RANGE_KEYS.forEach(function (pair) {
     var k = pair[0], cur = rng[k] || sd[k] || { min: 0, max: 0, default: 0 };
@@ -3040,7 +3768,7 @@ function renderOps() {
     "</div>";
   h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>实例锁</h2>' +
     '<div class="card-actions"><button class="btn btn-sm" data-action="tick"' + (writable() ? "" : " disabled") +
-    ">超时扫描</button><button class=\"btn btn-sm\" data-action=\"cascade\"" + (writable() ? "" : " disabled") +
+    ">超时扫描</button><button class=\"btn btn-sm\" data-action=\"cascade\"" + (writable() && S.meta.level > 1 ? "" : " disabled") +
     ">级联上报</button></div></div><div class=\"card-body tight\">";
   var lockRows = Object.keys(locks);
   if (!lockRows.length) {
@@ -3112,8 +3840,81 @@ function renderOps() {
   }
   h += "</div></div>";
 
+  var ws = o.workspace;
+  if (ws) {
+    var free = (ws.free_bytes / 1073741824).toFixed(1);
+    h += '<div class="card"><div class="card-head"><h2>节点工作空间</h2>' +
+      '<span class="sub">磁盘可用 ' + free + ' GB · 待同步快照 ' + ws.pending + '</span></div>' +
+      '<div class="card-body"><div class="mono">' + esc(ws.home) + '</div><p>' +
+      esc(ws.parent ? ws.parent + " → " + ws.node : ws.node) + ' · L' + ws.level +
+      ' · ' + esc(executionSummary(S.caps || {}).executor) +
+      '</p><p>守护循环 · ' + esc(executionSummary(S.caps || {}).daemon) + '</p><div class="chip-row">';
+    (ws.children || []).forEach(function (child) {
+      var health = {MISSING:"未上报", ONLINE:"在线", STALE:"过期"};
+      h += '<span class="chip">' + esc(child.id) + (child.required ? ' · 必选' : ' · 可选') +
+        ' · ' + esc(health[child.health]) + '</span>';
+    });
+    h += '</div></div></div>';
+    h += '<div class="card"><div class="card-head"><h2>跨节点升级任务</h2></div><div class="card-body">';
+    if (writable()) {
+      h += '<div class="flow-actions"><label>任务组<input class="input" id="cp-group" placeholder="任务组 ID"></label>' +
+        '<label>下级路径<input class="input" list="cp-routes" id="cp-route" placeholder="line/edge"></label><datalist id="cp-routes"></datalist>' +
+        '<label>实例<input class="input" id="cp-inst" list="cp-instances" placeholder="实例 ID"></label><datalist id="cp-instances"></datalist>' +
+        '<label>已发布版本<input class="input" id="cp-ver" list="cp-versions" placeholder="选择版本"></label><datalist id="cp-versions"></datalist>' +
+        '<button class="btn btn-primary" data-action="campaign">发起远程预检</button></div><p id="cp-scope" class="sub"></p>';
+    }
+    if (ws.unmatched_count) {
+      h += '<details class="fleet-branch"><summary>未匹配回执 ' + ws.unmatched_count +
+        ' 条 · 最近 20 条，按请求编号到下级核实</summary>';
+      ws.unmatched.forEach(function (r) {
+        h += '<div class="node-resource">' + esc(r.child + " · " + r.id + " · " + r.reason) +
+          '<div class="sub">' + esc([fmtTime(r.observed * 1000), campaignLabel(r, new Set()),
+          r.run_id, r.message].filter(Boolean).join(" · ")) + '</div></div>';
+      });
+      h += '</details>';
+    }
+    if ((ws.campaigns || []).length) {
+      h += '<div class="table-wrap"><table><thead><tr><th>任务组</th><th>路径</th><th>实例 / 版本</th><th>状态</th><th>切换单 / 原因</th></tr></thead><tbody>';
+      var applied = new Set(ws.campaigns.map(function (x) {return x.check;}));
+      ws.campaigns.forEach(function (x) {
+        var preview = x.check === "preview", expired = x.expires <= Date.now()/1000;
+        var action = preview && x.plan && !x.source && !applied.has(x.id) && !expired && writable() ?
+          '<button class="btn btn-primary btn-sm" data-action="remote-confirm" data-id="' + esc(x.id) + '">核对并下发</button>' : "";
+        var label = campaignLabel(x, applied);
+        var detail = x.recovering ? "仅查询原回执，未重新下发 · " + x.id : x.message || x.run_id || "—";
+        h += '<tr><td>' + esc(x.group) + '</td><td>' + esc([ws.node].concat(x.route).join(' → ')) +
+          '</td><td>' + esc(x.instance + ' / ' + x.version) + '</td><td>' +
+          (x.recovering || preview || x.status === "QUEUED" ? esc(label) : badge(x.status, label)) + '</td><td>' +
+          (x.plan ? '<div class="plan-line">' + esc(planText(x.plan)) + '</div>' + action : esc(detail)) + '</td></tr>';
+      });
+      h += '</tbody></table></div>';
+    } else h += '<div class="table-empty">暂无跨节点升级请求</div>';
+    h += '</div></div>';
+  }
+
+  var rollup = o.cascade || {}, counts = rollup.counts || {}, examples = rollup.issues || [];
+  h += '<div class="card"><div class="card-head"><h2>级联汇总</h2>' + badge(rollup.status || "UNKNOWN") +
+    '</div><div class="card-body"><p>按实例取最近一次切换单，含下级最后上报的任务。成功 ' +
+    (counts.success || 0) + ' · 在途 ' + (counts.running || 0) + ' · 失败 ' + (counts.failed || 0) +
+    ' · 拒绝 ' + (counts.rejected || 0) + ' · 取消 ' + (counts.cancelled || 0) + '</p>';
+  if (examples.length) {
+    h += '<p class="sub">共 ' + rollup.issue_count + ' 条异常，显示 ' + examples.length +
+      ' 条。心跳过期时，任务计数保留最后一次上报值。</p>' +
+      '<div class="chip-row">' + Object.keys(rollup.reasons || {}).map(function (key) {
+        return '<span class="chip">' + esc(key) + " × " + esc(rollup.reasons[key]) + '</span>';
+      }).join("") + (rollup.other_reasons ? '<span class="chip">其他 × ' + rollup.other_reasons + '</span>' : "") + '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>节点路径</th><th>设备 / 步骤</th><th>原因</th><th>来源任务</th></tr></thead><tbody>';
+    examples.forEach(function (item) {
+      h += '<tr><td>' + esc(item.path.join(" → ")) + '</td><td>' +
+        esc([item.device_id, item.stage].filter(Boolean).join(" / ") || "—") + '</td><td>' +
+        esc(item.code) + '<div class="sub">' + esc(item.message) + '</div></td><td>' +
+        esc(item.task_id || item.run_id || "—") + '</td></tr>';
+    });
+    h += '</tbody></table></div>';
+  }
+  h += '</div></div>';
   h += '<div class="card"><div class="card-head"><h2>子节点视图</h2>' +
-    '<span class="sub" title="下级节点定期把汇总状态上报给上级；上级只展示、不重算。"' +
+    '<span class="sub" title="本节点合并本地任务与各直属子节点的最新报告。' +
     '心跳超过设置里的判死阈值就不再更新，标为「过期」">' +
     "下级节点上报 · 心跳过期会标为「过期」</span></div>" +
     '<div class="card-body tight">';
@@ -3123,7 +3924,7 @@ function renderOps() {
     // 不说明的话，现场会一直在找"为什么是空的"。
     h += '<div class="table-empty">还没有下级节点上报' +
       '<div class="faint" style="margin-top:4px">单机部署时这里是空的，属正常。' +
-      "只有多机级联部署（下级跑 ota daemon 并配置了上报目标）才会有数据。</div></div>";
+      "只有多机级联部署（下级运行 ota serve --cascade 并配置上报目标）才会有数据。</div></div>";
   } else {
     h += '<div class="table-wrap"><table><thead><tr><th>节点</th><th>级别</th><th>状态</th><th>最后上报</th><th>心跳</th></tr></thead><tbody>';
     nkeys.forEach(function (n) {
@@ -3131,12 +3932,13 @@ function renderOps() {
       h += "<tr><td>" + esc(n) + "</td><td>L" + esc(m.level == null ? "—" : m.level) + "</td><td>" +
         badge(m.status || "UNKNOWN") + '</td><td class="nowrap">' +
         (m.last_seen ? esc(fmtTime(new Date(m.last_seen * 1000).toISOString())) : "—") + "</td><td>" +
-        (m.stale ? badge("FAILED", "过期") : badge("SUCCESS", "正常")) + "</td></tr>";
+        (m.missing ? badge("FAILED", "未上报") : m.stale ? badge("FAILED", "过期") : badge("SUCCESS", "正常")) + "</td></tr>";
     });
     h += "</tbody></table></div>";
   }
   h += "</div></div></div>";
   $("v-ops").innerHTML = h;
+  if ($("cp-route")) campaignChoices();
 }
 
 /* ---------- 系统能力 ---------- */
@@ -3151,8 +3953,8 @@ function renderSystem() {
     kpi("审计链", c.audit_chain ? "有效" : "异常", chainsDesc(), "audit", c.audit_chain ? "ok" : "danger") +
     "</div>";
   h += '<div class="card"><div class="card-head"><h2>能力状态</h2></div><div class="card-body"><dl class="kv-grid">' +
-    "<dt>执行器</dt><dd>" + (c.executor ? badge("SUCCESS", "已启用") : "未启用（仅编排）") + "</dd>" +
-    "<dt>守护循环</dt><dd>" + (c.daemon ? badge("SUCCESS", "已接入") : "未接入") + "</dd>" +
+    "<dt>执行器</dt><dd>" + esc(executionSummary(c).executor) + "</dd>" +
+    "<dt>守护循环</dt><dd>" + esc(executionSummary(c).daemon) + "</dd>" +
     "<dt>插件</dt><dd>" + esc((c.plugins || []).join(", ") || "无") + "</dd>" +
     "<dt>传输</dt><dd>" + esc(c.transport || "—") + "</dd>" +
     "<dt>通知</dt><dd>" + esc(c.notifier || "—") + "</dd>" +
@@ -3218,14 +4020,14 @@ function renderBundle() {
     '<span class="sub">打包定义，不打包现场事实</span></div><div class="card-body">' +
     '<div class="field"><label>实例</label><select class="select" id="b-inst">' +
     (opts || '<option value="">无实例</option>') + "</select>" +
-    '<div class="hint">包内容取自这个实例：它的类型模板、脚本集、以及（可选）版本档</div></div>' +
+    '<div class="hint">按当前实例选择类型模板、程序集和对应版本集的清单</div></div>' +
     '<div class="field"><label>输出包名</label>' +
     '<input class="input" id="b-out" placeholder="留空则用 &lt;实例&gt;.tar.gz">' +
     '<div class="hint">固定落在状态目录 bundles/ 下；同名会覆盖</div></div>' +
-    '<div class="field"><label>脚本根目录</label><input class="input" id="b-scripts" value="scripts" placeholder="scripts">' +
-    '<div class="hint">相对配置根目录；打包时按这里去找实例引用的脚本文件</div></div>' +
+    '<div class="field"><label>脚本根目录</label><input class="input" id="b-scripts" placeholder="留空使用配置目录下的 scripts">' +
+    '<div class="hint">按脚本集 ID 和版本查找。已指定实例程序目录时优先使用它</div></div>' +
     '<div class="field"><label class="check"><input type="checkbox" id="b-arc"> ' +
-    "包含版本档<span class=\"faint\">（连同固件包一起带走，包会大一些）</span></label>" +
+    "携带本地升级文件<span class=\"faint\">（版本清单始终包含，缺失文件会提示）</span></label>" +
     '<label class="check" style="margin-top:4px"><input type="checkbox" id="b-mem"> ' +
     "保留成员快照<span class=\"faint\">（带过去但标记为待核对，导入后要自己确认设备清单）</span></label></div>" +
     '<button class="btn btn-primary" data-action="bundle-create"' + (writable() ? "" : " disabled") + ">" +
@@ -3241,16 +4043,18 @@ function renderBundle() {
     '<div class="row" style="display:flex;gap:8px;flex-wrap:wrap">' +
     '<button class="btn" data-action="bundle-inspect">查看内容</button>' +
     '<button class="btn" data-action="bundle-verify">校验完整性</button>' +
+    '<button class="btn" data-action="bundle-preview"' + (writable() ? "" : " disabled") + '>导入预检</button>' +
     '<button class="btn btn-primary" data-action="bundle-import"' + (writable() ? "" : " disabled") + '>导入</button></div>' +
-    // 三个按钮的差别要写出来：不写的话用户只会点最显眼的那个
+    '<div class="field"><label>目标现场清单（可选，选择 JSON 文件）</label><input id="b-targets" type="file" accept=".json,application/json">' +
+    '<div class="hint">使用文件中的 targets 数组替换包内设备。留空时沿用包内清单。</div></div>' +
     '<p class="faint" style="font-size:11.5px;margin-top:10px">' +
     "「查看内容」只读清单，不改任何东西；「校验完整性」会逐文件比对哈希，" +
-    "被改过就报出是哪个文件；「导入」才真正写配置。导入默认清空成员快照，" +
+    "「导入预检」检查设备、程序与版本冲突。点击「导入」并确认后才写入，" +
     "且只落地该实例用到的类型模板与版本档。</p>" +
     '<div id="b-result" style="margin-top:14px"></div></div></div></div>' +
     '<div class="card"><div class="card-head"><h2>迁移边界</h2>' +
     '<span class="sub">哪些东西过去了、哪些必须重新做</span></div><div class="card-body"><dl class="kv-grid">' +
-    "<dt>包含</dt><dd>实例定义、类型模板、规则版本、脚本集、可选版本档</dd>" +
+    "<dt>包含</dt><dd>实例定义、类型模板、规则、所选程序集、版本清单、可选升级文件</dd>" +
     "<dt>不包含</dt><dd>切换单、实例锁、任务租约、审计链、设备实时状态 —— " +
     "这些都是现场事实，搬到别的机器上没有意义</dd>" +
     "<dt>导入后</dt><dd>需重新对齐成员与目标版本；审计从新节点本地重新累积，" +
@@ -3286,6 +4090,9 @@ async function bundleCreate() {
     renderBundleResult('<dl class="kv-grid">' +
       "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
       "<dt>文件数</dt><dd>" + esc(r.files) + "</dd>" +
+      "<dt>版本档 / 制品</dt><dd>" + r.versions.length + " / " + r.artifacts.length + "</dd>" +
+      (r.has_program ? "" : "<dt>注意</dt><dd>包内无程序，请核对脚本目录</dd>") +
+      (r.missing_artifacts.length ? "<dt>未随包提供</dt><dd>" + esc(r.missing_artifacts.join("、")) + "</dd>" : "") +
       "<dt>包哈希</dt><dd><span class=\"hash\">" + esc(r.bundle_hash) + "</span></dd>" +
       "<dt>包名</dt><dd><span class=\"mono\">" + esc(out) + "</span></dd></dl>");
   } catch (e) { toast("err", "创建失败", e.message); }
@@ -3301,6 +4108,11 @@ async function bundleInspect(verify) {
       "<dt>包版本</dt><dd>" + esc(r.bundle_version) + "</dd>" +
       "<dt>文件数</dt><dd>" + esc(r.files) + "</dd>" +
       "<dt>校验</dt><dd>" + (r.valid ? badge("SUCCESS", "通过") : badge("FAILED", "失败")) + "</dd>" +
+      (m.versions ? "<dt>版本清单</dt><dd>" + esc(m.versions.join("、") || "未提供") + "</dd>" : "") +
+      (m.artifacts ? "<dt>升级文件</dt><dd>" + m.artifacts.length + " 个</dd>" : "") +
+      (m.missing_artifacts && m.missing_artifacts.length ? "<dt>未随包提供</dt><dd>" +
+        esc(m.missing_artifacts.join("、")) + "</dd>" : "") +
+      (m.has_program === false ? "<dt>注意</dt><dd>包内无程序</dd>" : "") +
       (m.created_at ? "<dt>创建时间</dt><dd>" + esc(fmtTime(m.created_at)) + "</dd>" : "") +
       (m.script_set_id ? "<dt>脚本集</dt><dd>" + esc(m.script_set_id) + " v" + esc(m.script_version || "") + "</dd>" : "") +
       "</dl>";
@@ -3313,16 +4125,80 @@ async function bundleInspect(verify) {
       r.files + " 个文件");
   } catch (e) { toast("err", "读取失败", e.message); }
 }
-async function bundleImport() {
+async function sendCampaign() {
+  var req = {group:$("cp-group").value.trim(), route:$("cp-route").value.trim().split("/"),
+    instance:$("cp-inst").value.trim(), version:$("cp-ver").value.trim()};
+  if (!req.group || !req.instance || !req.version || req.route.some(function (p) {return !p;})) {
+    toast("err", "请填写任务组、下级路径、实例和目标版本"); return;
+  }
+  var button = document.querySelector('[data-action="campaign"]');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    var result = await api("campaign/preview", req);
+    if (result.status === "REJECTED") throw new Error(result.message);
+    toast("ok", "已请求远程预检", "收到回执后可在任务表确认升级。");
+    ["cp-group","cp-route","cp-inst","cp-ver"].forEach(function (id) {$(id).value = "";});
+    await refresh({silent:true});
+    var polls = 0;
+    async function poll() {
+      if (S.view !== "ops" || ++polls > 40) return;
+      try {
+        var rows = await api("campaign?group=" + encodeURIComponent(req.group));
+        var found = rows.find(function (x) { return x.id === result.id; });
+        if (found && found.done) {
+          if (!modalOpen() && !$("cp-group").value && !$("cp-route").value) await refresh({silent:true});
+          if (found.status === "READY") toast("ok","预检已返回","请核对范围后确认升级");
+          else toast("err","预检失败",found.message);
+          return;
+        }
+        setTimeout(poll,1500);
+      } catch (e) {toast("err","获取预检回执失败",e.message);}
+    }
+    setTimeout(poll,1200);
+  } catch (e) {toast("err","预检提交失败",e.message);}
+  finally {button.disabled = false;}
+}
+function planText(p) {
+  return "共 " + p.total + " 台 · 在线 " + p.online + " · 许可未知 " + p.unknown +
+    " · 禁止 " + p.denied + " · 并发 " + (p.concurrency || "不限") + " · " + p.waves +
+    " 个波次 · 首批 " + p.first + " 台 · " + (p.approval ? "需审批" : "免审批");
+}
+async function confirmRemote(id) {
+  var row = S.ops.workspace.campaigns.find(function (x) {return x.id === id;});
+  if (!row || !row.plan) return;
+  if (!await confirmAction({title:"确认远程升级",ok:"确认下发",
+      text:row.route.join(" → ") + " · " + row.instance + " → " + row.version,
+      detail:planText(row.plan) + "。全部目标均会建单。设备状态只供核对，执行节点将复核范围，现场预检由业务程序负责。"})) return;
+  try {
+    var result = await api("campaign/confirm",{id:id});
+    if (result.status === "REJECTED") throw new Error(result.message);
+    toast("ok","已登记升级请求",result.id);
+    await refresh({silent:true});
+  } catch (e) {toast("err","下发失败",e.message);}
+}
+async function bundleImport(preview) {
   var p = $("b-path").value.trim();
   if (!p) { toast("err", "导入失败", "请填写包名"); return; }
-  var ok = await confirmAction({
-    title: "导入迁移包", ok: "导入", text: "将覆盖同名实例定义与脚本文件；现场状态不会导入。",
-    detail: p
-  });
-  if (!ok) return;
   try {
-    var r = await api("bundle/import", { path: p, scripts_root: "scripts", operator: operator() });
+    var body = { path: p, operator: operator(), dry_run: true };
+    var file = $("b-targets").files[0];
+    if (file) {
+      var data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+      body.targets = Array.isArray(data) ? data : data.targets;
+      if (!Array.isArray(body.targets)) throw new Error("请提供 targets 数组");
+    }
+    var plan = await api("bundle/import", body);
+    var summary = "启用设备 " + plan.enabled_targets + " 台 · 版本档 " + plan.versions.length +
+      " 个 · 升级文件 " + plan.artifacts.length + " 个 · 计划写入 " + plan.planned.length + " 项";
+    renderBundleResult("<p>" + esc(summary) + "</p><p>" + esc(plan.note) + "</p>" +
+      '<div class="code-block">' + esc(plan.planned.join("\n")) + "</div>");
+    if (preview) return;
+    if (!await confirmAction({title: "导入迁移包", ok: "导入", text: summary,
+        detail: p + " · " + (file ? file.name : "使用包内清单") + " · 同名实例不会覆盖，仅导入配置与文件。"})) return;
+    body.dry_run = false;
+    var r = await api("bundle/import", body);
+    S.plan = null;
     toast("ok", "已导入实例 " + r.instance_id,
       "配置 " + (r.landed || []).length + " 项 · 脚本 " + r.scripts_copied.length + " 个" +
       (r.needs_members ? " · 需补齐成员快照" : ""));
@@ -3666,8 +4542,13 @@ function handleAction(action, el) {
     case "edit-instance": editInstanceModal(id); break;
     case "delete-instance": deleteInstance(id); break;
     case "open-inst": openInstance(id); break;
+    case "instance-check": checkInstanceModal(id); break;
+    case "field-review": reviewField(id); break;
+    case "device-list": deviceInstance = id; deviceActivity = ""; go("devices"); break;
     case "inst-filter": S.filters.instState = el.getAttribute("data-key") || "all"; renderInstances(); break;
-    case "new-run": createRun(el.getAttribute("data-instance") || id); break;
+    case "series": S.filters.arch = id; go("archives"); break;
+    case "new-run": if (drawerOpen()) closeDrawer(); createRun(el.getAttribute("data-instance") || id, el.dataset.version); break;
+    case "control": actRun(id, "control", {task_id: el.dataset.task, operation_id: el.dataset.operation, action: el.dataset.op}); break;
     case "run": actRun(id, el.getAttribute("data-op")); break;
     case "run-filter": S.filters.runState = el.getAttribute("data-key") || "all"; renderRuns(); break;
     case "open-arch": openArchive(id); break;
@@ -3713,6 +4594,11 @@ function handleAction(action, el) {
     case "bundle-create": bundleCreate(); break;
     case "bundle-inspect": bundleInspect(false); break;
     case "bundle-verify": bundleInspect(true); break;
+    case "node-inspect": inspectNode(el.dataset.node); break;
+    case "remote-plan": remotePlan(el.dataset.node, el.dataset.item); break;
+    case "campaign": sendCampaign(); break;
+    case "remote-confirm": confirmRemote(id); break;
+    case "bundle-preview": bundleImport(true); break;
     case "bundle-import": bundleImport(); break;
     case "sim-run": runSimulation(); break;
     case "go": go(el.getAttribute("data-tab")); break;
@@ -3846,6 +4732,10 @@ function init() {
   go(view, true);
   refresh({ silent: true });
   setInterval(function () {
+    if ($("b-targets") && $("b-targets").files.length) return;
+    if (["cp-group", "cp-route", "cp-inst", "cp-ver"].some(function (id) {
+      return $(id) && $(id).value;
+    })) return;
     if (S.auto && !document.hidden && !modalOpen() && !drawerOpen() && !isEditing()) {
       refresh({ silent: true });
     }
