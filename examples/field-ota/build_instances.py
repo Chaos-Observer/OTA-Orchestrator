@@ -189,7 +189,9 @@ def generate(source: Path, output: Path, devices: int = 1):
         profile["categories"][key] = {"instance_id": spec["instance"], "type_id": spec["type_id"],
                                       "versions": [m["version"] for m in manifests],
                                       "artifacts": sum(len(m["artifact_list"]) for m in manifests),
-                                      "adapter_ready": spec["params"].get("adapter_ready", True),
+                                      "production_adapter_ready": bool(
+                                          spec.get("production_adapter_ready", False)),
+                                      "simulation_adapter_ready": True,
                                       "target_count": devices,
                                       "source_folder": str(source / spec["folder"])}
         generated.append((spec, manifests, inst))

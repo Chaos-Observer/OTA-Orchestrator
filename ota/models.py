@@ -56,7 +56,11 @@ class RuleTemplate:
 
 @dataclass
 class TypeTemplate:
-    """类型模板 - 每种更新单元一份，由元规则模板校验。"""
+    """Business-defined OTA type metadata.
+
+    The framework consumes only the generic artifact, script and verification
+    contract. ``extensions`` preserves declarations owned by a device domain.
+    """
     type_id: str
     based_on_rule_version: str
     artifact_format: str
@@ -67,7 +71,8 @@ class TypeTemplate:
     self_accept_probe: Dict = field(default_factory=dict)
     allowed_strategy_range: Dict = field(default_factory=dict)
     script_entrypoints: List[str] = field(default_factory=list)
-    verification: Dict = field(default_factory=dict)  # 可选增强：hash/signature
+    verification: Dict = field(default_factory=dict)
+    extensions: Dict = field(default_factory=dict)
 
 
 @dataclass

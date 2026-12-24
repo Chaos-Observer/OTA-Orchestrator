@@ -99,6 +99,26 @@ class TestValidateContent(_Base):
         errors, _, _ = validate_content(self.cfg, "type", "other-name", content)
         self.assertTrue(any("不一致" in e for e in errors))
 
+    def test_open_type_ids_extensions_and_portable_case_collisions(self):
+        from ota.rules import load_type_template
+        content = self.read(os.path.join("types", "mcu_firmware.yaml"))
+        content = content.replace("type_id: mcu_firmware", "type_id: Vendor.Package-X", 1)
+        content += "\nvendor_protocol:\n  transport: proprietary\n  family: package-x\n"
+        res = write_config(self.cfg, "type", "Vendor.Package-X", content,
+                           state_root=self.state, allow_create=True)
+        self.assertTrue(res["created"])
+        loaded = load_type_template(os.path.join(self.cfg, "types", "Vendor.Package-X.yaml"))
+        self.assertEqual(loaded.extensions["vendor_protocol"]["family"], "package-x")
+        collision = content.replace("Vendor.Package-X", "vendor.package-x", 1)
+        with self.assertRaises(ConfigApiError):
+            write_config(self.cfg, "type", "vendor.package-x", collision,
+                         state_root=self.state, allow_create=True)
+        for bad_id in ("NUL", "trailing."):
+            reserved = content.replace("Vendor.Package-X", bad_id, 1)
+            with self.subTest(type_id=bad_id), self.assertRaises(ConfigApiError):
+                write_config(self.cfg, "type", bad_id, reserved,
+                             state_root=self.state, allow_create=True)
+
     def test_validate_leaves_no_file_in_config_dir(self):
         """缺陷 3：校验过程不得在配置目录留下临时文件。"""
         before = sorted(os.listdir(os.path.join(self.cfg, "instances")))

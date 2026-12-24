@@ -14,6 +14,9 @@ from .runtime import make_framework
 DIRS = ("config/instances", "config/types", "config/scripts", "config/archives",
         "config/manifests", "state/bundles", "work", "logs", "inventory", "data", "cache")
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+def _attributes(value):
+    from .identity import normalize_node_attributes
+    return normalize_node_attributes(value)
 
 
 def component(name):
@@ -50,9 +53,80 @@ class Workspace:
         if type(self.level) is not int or self.level < 1:
             raise ValueError("节点层级必须为正整数")
         self.spec = spec
-        self.cascade = spec.get("cascade", {})
-        if not isinstance(self.cascade, dict):
-            raise ValueError("cascade 必须为对象")
+        self.identity = _attributes(spec.get("identity", spec.get("node_attributes", {})))
+        raw_cascade = spec.get("cascade", {})
+        if not isinstance(raw_cascade, dict):
+            raise ValueError("cascade must be an object")
+        self.cascade = dict(raw_cascade)
+        streams = self.cascade.get("streams")
+        self.streams_configured = streams is not None
+        if streams is not None:
+            if not isinstance(streams, dict):
+                raise ValueError("cascade.streams must be an object")
+            mode = streams.get("mode")
+            if mode is not None and not isinstance(mode, str):
+                raise ValueError("cascade.streams.mode must be a string")
+            aliases = {"push": "upstream"}
+            mode = aliases.get(mode, mode)
+            if mode is None:
+                has_up = streams.get("upstream", streams.get("up")) is not None
+                has_down = bool(streams.get("downstream", streams.get("down", [])))
+                mode = ("bidirectional" if has_up and has_down else
+                        "upstream" if has_up else "downstream" if has_down else "disabled")
+            if mode not in ("disabled", "upstream", "downstream", "bidirectional"):
+                raise ValueError("cascade.streams.mode must be disabled, upstream, downstream or bidirectional")
+            if ("upstream" in streams and "up" in streams
+                    and streams["upstream"] != streams["up"]):
+                raise ValueError("configure only one of cascade.streams.upstream and up")
+            if ("downstream" in streams and "down" in streams
+                    and streams["downstream"] != streams["down"]):
+                raise ValueError("configure only one of cascade.streams.downstream and down")
+            if ("listen" in streams and "listen" in self.cascade
+                    and streams["listen"] != self.cascade["listen"]):
+                raise ValueError("cascade.streams.listen conflicts with cascade.listen")
+            upstream = streams.get("upstream", streams.get("up"))
+            downstream_key = "downstream" if "downstream" in streams else "down"
+            downstream = streams.get(downstream_key, [])
+            if upstream is not None and not isinstance(upstream, dict):
+                raise ValueError("cascade.streams.upstream must be an object")
+            if not isinstance(downstream, list):
+                raise ValueError("cascade.streams.downstream must be a list")
+            if upstream is not None:
+                self._validate_peer(upstream, upstream=True)
+            seen = set()
+            normalized = {}
+            for item in downstream:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    raise ValueError("every cascade.streams.downstream item needs an id")
+                child_id = item["id"]
+                if child_id in seen:
+                    raise ValueError("duplicate downstream id: " + child_id)
+                seen.add(child_id)
+                self._validate_peer(item, upstream=False)
+                normalized[child_id] = {k: v for k, v in item.items() if k != "id"}
+            if "parent" in self.cascade:
+                if upstream is None:
+                    raise ValueError("configure the link only once in streams.upstream")
+                if self.cascade["parent"] != upstream:
+                    raise ValueError("streams.upstream conflicts with parent")
+            if "children" in self.cascade:
+                legacy_children = self.cascade["children"]
+                if legacy_children != normalized:
+                    raise ValueError("configure the child links only once in streams.downstream")
+            if upstream is None:
+                self.cascade.pop("parent", None)
+            else:
+                self.cascade["parent"] = upstream
+            self.cascade["children"] = normalized
+            if "listen" in streams:
+                self.cascade["listen"] = streams["listen"]
+            if mode in ("upstream", "bidirectional") and upstream is None:
+                raise ValueError("stream mode requires an upstream peer")
+            if mode in ("downstream", "bidirectional") and not normalized:
+                raise ValueError("stream mode requires at least one downstream peer")
+            if mode in ("downstream", "bidirectional") and "listen" not in self.cascade and "listen" not in streams:
+                raise ValueError("downstream stream requires cascade.listen")
+            self.cascade["stream_mode"] = mode
         if "listen" in self.cascade:
             listen = self.cascade["listen"]
             if (not isinstance(listen, dict) or not isinstance(listen.get("host", ""), str)
@@ -71,6 +145,7 @@ class Workspace:
                     or not isinstance(item, dict) or type(item.get("required", True)) is not bool
                     or type(item.get("level")) is not int or item["level"] <= self.level):
                 raise ValueError("下级节点身份或层级无效")
+            self._validate_peer(dict(item, id=name), upstream=False, check_level=False)
         parent = self.cascade.get("parent")
         if parent is not None and (not isinstance(parent, dict) or self.level == 1
                 or not isinstance(parent.get("id"), str) or not ID.fullmatch(parent["id"])
@@ -78,6 +153,17 @@ class Workspace:
                 or not isinstance(parent.get("ca", ""), str)
                 or parent["id"] in self.children or parent["id"] == self.node):
             raise ValueError("上级节点配置无效")
+        if parent is not None:
+            self._validate_peer(parent, upstream=True)
+        self.upstream = parent
+        self.downstream = self.children
+        legacy_mode = ("bidirectional" if parent and self.children else
+                       "upstream" if parent else "downstream" if self.children else "disabled")
+        self.stream_mode = self.cascade.get("stream_mode", legacy_mode)
+        if self.stream_mode == "push":
+            self.stream_mode = "upstream"
+        if self.stream_mode not in ("disabled", "upstream", "downstream", "bidirectional"):
+            raise ValueError("stream_mode must be disabled, upstream, downstream or bidirectional")
         for k, default in (("interval_sec", 5), ("stale_after_sec", 30), ("timeout_sec", 5)):
             v = self.cascade.get(k, default)
             if type(v) not in (int, float) or not 0.1 <= v <= 86400:
@@ -90,7 +176,7 @@ class Workspace:
 
     @classmethod
     def init(cls, home, node_id, level=1):
-        ws = cls(home, dict(schema=1, id=node_id, level=level, execute=False,
+        ws = cls(home, dict(schema=1, id=node_id, level=level, identity={}, execute=False,
                             cascade=dict(interval_sec=5, stale_after_sec=30, children={})))
         if ws.home.exists() and any(ws.home.iterdir()):
             raise ValueError("请选择新的目录或空目录")
@@ -102,6 +188,32 @@ class Workspace:
         with ws.framework():
             pass
         return ws
+
+    def _validate_peer(self, peer, *, upstream, check_level=True):
+        """Validate one link while leaving transport and OTA semantics replaceable."""
+        if not isinstance(peer, dict):
+            raise ValueError("cascade link must be an object")
+        node_id = peer.get("id")
+        if not isinstance(node_id, str) or not ID.fullmatch(node_id) or node_id == self.node:
+            raise ValueError("cascade link id is invalid")
+        if upstream:
+            if check_level and self.level == 1:
+                raise ValueError("a level-1 node cannot configure upstream")
+            if not isinstance(peer.get("endpoint"), str) or not peer["endpoint"].strip():
+                raise ValueError("upstream.endpoint must be a non-empty string")
+            level = peer.get("level")
+            if level is not None and (type(level) is not int or level >= self.level or level < 1):
+                raise ValueError("upstream.level must be lower than the current level")
+        else:
+            level = peer.get("level")
+            if check_level and (type(level) is not int or level <= self.level):
+                raise ValueError("downstream.level must be higher than the current level")
+        for key in ("token_env", "ca", "endpoint"):
+            value = peer.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError("cascade link %s must be a string" % key)
+        if type(peer.get("required", True)) is not bool:
+            raise ValueError("downstream.required must be boolean")
 
     @classmethod
     def open(cls, home):
@@ -130,6 +242,7 @@ class Workspace:
 
     def framework(self, **options):
         options.setdefault("stale_after", self.cascade.get("stale_after_sec", 30))
+        options.setdefault("node_attributes", self.identity)
         fw = make_framework(self.level, self.node, state_root=str(self.state), **options)
         try:
             return self.attach(fw)
@@ -177,6 +290,8 @@ class Workspace:
         with fw.store.transaction(read_only=True):
             db = fw.store.conn
             result = dict(home=str(self.home), node=self.node, level=self.level,
+                          identity=self.identity, stream_mode=self.stream_mode,
+                          upstream=(self.upstream or {}).get("id"),
                           parent=(self.cascade.get("parent") or {}).get("id"), children=nodes,
                           free_bytes=usage.free, total_bytes=usage.total,
                           execute=self.spec.get("execute", False), runtime=self.daemon_status(fw),

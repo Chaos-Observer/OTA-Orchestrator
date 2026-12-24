@@ -33,7 +33,7 @@ python -m ota.cli web --home line-a --writable --port 8080
 python -m ota.cli --config-root ./config --state-root ./state plan
 ```
 
-Web 的 `/api/health` 会回报实际使用的配置根目录、状态根目录对应节点、审计链状态和段数。启动多个节点时必须使用不同端口，并为每个节点指定独立的 `--home` 或 `--state-root`，否则页面可能连接到另一个已占用端口的服务。
+推荐 API 根路径为 `/api/ota/...`，例如 `GET /api/ota/health`。既有 `/api/...` 地址继续兼容，两种路径进入同一鉴权、请求体限制和路由实现。health 会回报当前节点身份属性、级联方向、配置根目录、状态根目录和审计链状态。启动多个节点时为每个节点指定独立的 `--home` 或 `--state-root`。
 
 ```python
 from ota import make_framework
@@ -42,7 +42,7 @@ with make_framework(level=2, node_id="line-a", state_root="./state/line-a") as f
     print(fw.cascade_status())
 ```
 
-[多级级联](docs/多级级联.md)按直属上级逐跳汇总。成功只传状态和统计，异常附带来源路径、错误码和有界摘要。接收回执与升级结果独立。
+[多级级联](docs/多级级联.md)按直属上级逐跳汇总，推荐的 `cascade.streams` 可分别启用一个 Upstream 与多个 Downstream。成功只传状态和统计，异常附带来源路径、错误码和有界摘要。接收回执与升级结果独立。
 
 ## 快速开始
 
@@ -161,6 +161,7 @@ python verify/_demo_web.py            # 2 实例 / 2 版本档 / 4 切换单 / 4
 ## 文档
 
 - [多级级联](docs/多级级联.md) — 独立安装、拓扑、快照、回执和跨机上报示例
+- [框架迭代路线图](docs/框架迭代路线图.md) — 扩展点、约束边界和分阶段演进
 - [设计说明](docs/OTA管理系统设计说明.md) — 对象模型、边界、v1.1/v1.2 修订
 - [配置文件与数据模型](docs/配置文件与数据模型.md) — 字段格式与对象关系
 - [部署与运维手册](docs/部署与运维手册.md) — 安装、级联部署、故障处理

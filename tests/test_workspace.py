@@ -92,6 +92,184 @@ class WorkspaceTests(unittest.TestCase):
             with CascadeRuntime(fw):
                 self.fail("plain HTTP listening on external interface")
 
+    def test_streams_are_strict_configurable_and_disabled_is_quiet(self):
+        spec = dict(self.ws.spec)
+        spec["identity"] = {"role": "edge", "site": "factory-a", "line": "line-01"}
+        spec["cascade"] = {
+            "interval_sec": 1,
+            "stale_after_sec": 10,
+            "streams": {
+                "mode": "disabled",
+                "upstream": {"id": "line", "level": 2,
+                             "endpoint": "http://127.0.0.1:8443", "token_env": "LINE_TOKEN"},
+                "downstream": [
+                    {"id": "cell-a", "level": 4, "required": True, "token_env": "CELL_A"},
+                    {"id": "cell-b", "level": 4, "required": False, "token_env": "CELL_B"},
+                ],
+            },
+        }
+        ws = Workspace(self.ws.home, spec)
+        self.assertEqual(ws.stream_mode, "disabled")
+        self.assertEqual(sorted(ws.downstream), ["cell-a", "cell-b"])
+        self.assertEqual(ws.identity["site"], "factory-a")
+        with patch.dict(os.environ, LINE_TOKEN="line-key"):
+            with ws.framework() as fw, CascadeRuntime(fw) as runtime:
+                self.assertIsNone(runtime.worker)
+                self.assertIsNone(runtime.server)
+                self.assertEqual(runtime.step()["disabled"], True)
+
+        # A configured upstream peer must remain inert when only downstream is
+        # enabled, including an explicit attempt to run the reporting step.
+        ws.cascade["parent"] = {
+            "id": "line", "level": 2,
+            "endpoint": "http://127.0.0.1:1", "token_env": "LINE_TOKEN",
+        }
+        ws.stream_mode = "downstream"
+        ws.streams_configured = True
+        with ws.framework() as fw, patch.dict(os.environ, LINE_TOKEN="line-key"):
+            runtime = CascadeRuntime(fw)
+            self.assertEqual(runtime.step(), {
+                "disabled": True, "reason": "upstream_not_enabled",
+                "node_id": fw.node_id, "stream_mode": "downstream",
+            })
+        upstream_spec = dict(self.ws.spec)
+        upstream_spec["level"] = 3
+        upstream_spec["cascade"] = {"streams": {
+            "mode": "upstream",
+            "upstream": {"id": "line", "level": 2,
+                         "endpoint": "http://127.0.0.1:9", "token_env": "LINE_TOKEN"},
+            "downstream": [{"id": "cell", "level": 4,
+                             "token_env": "UNSET_CHILD_TOKEN"}],
+        }}
+        with patch.dict(os.environ, LINE_TOKEN="line-key", clear=False):
+            explicit = Workspace(self.ws.home, upstream_spec)
+            with explicit.framework() as fw:
+                runtime = CascadeRuntime(fw)
+                self.assertIsNone(runtime.server)
+                runtime.__exit__(None, None, None)
+
+        bad = dict(spec)
+        bad["cascade"] = {"streams": {"mode": "push", "downstream": [{"level": 4}]}}
+        with self.assertRaises(ValueError):
+            Workspace(self.ws.home, bad)
+        bad["cascade"] = {"streams": {"mode": "push", "downstream": [
+            {"id": "cell-a", "level": 4}, {"id": "cell-a", "level": 5}]}}
+        with self.assertRaises(ValueError):
+            Workspace(self.ws.home, bad)
+        bad["cascade"] = {"streams": {"mode": [], "downstream": []}}
+        with self.assertRaisesRegex(ValueError, "mode must be a string"):
+            Workspace(self.ws.home, bad)
+        bad["cascade"] = {"streams": {
+            "upstream": {"id": "line", "level": 2, "endpoint": "http://127.0.0.1"},
+            "up": {"id": "other", "level": 2, "endpoint": "http://127.0.0.1"},
+        }}
+        with self.assertRaisesRegex(ValueError, "only one"):
+            Workspace(self.ws.home, bad)
+        bad["cascade"] = {
+            "listen": {"port": 1},
+            "streams": {"mode": "downstream", "downstream": [
+                {"id": "cell-a", "level": 4}], "listen": {"port": 2}},
+        }
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            Workspace(self.ws.home, bad)
+
+    @patch.dict(os.environ, CELL_A_TOKEN="cell-a-key", CELL_B_TOKEN="cell-b-key")
+    def test_single_upstream_and_multiple_downstream_streams(self):
+        root_spec = dict(self.ws.spec)
+        root_spec["id"] = "hq"
+        root_spec["level"] = 1
+        root_spec["cascade"] = {
+            "streams": {"mode": "downstream", "downstream": [
+                {"id": "cell-a", "level": 2, "token_env": "CELL_A_TOKEN"},
+                {"id": "cell-b", "level": 2, "token_env": "CELL_B_TOKEN"},
+            ]},
+            "listen": {"port": 0},
+        }
+        root = Workspace(self.root / "hq", root_spec)
+        child_workspaces = []
+        for child_id, token_env in (("cell-a", "CELL_A_TOKEN"), ("cell-b", "CELL_B_TOKEN")):
+            base = Workspace.init(self.root / child_id, child_id, 2)
+            child_spec = dict(base.spec)
+            child_spec["identity"] = {"role": "cell", "cell_id": child_id}
+            child_spec["cascade"] = {"streams": {"mode": "upstream", "upstream": {
+                "id": "hq", "level": 1, "endpoint": "http://127.0.0.1:0",
+                "token_env": token_env,
+            }}}
+            child_workspaces.append(Workspace(base.home, child_spec))
+        with root.framework() as top, CascadeRuntime(top) as receiver:
+            self.assertIsNotNone(receiver.server)
+            self.assertIsNone(receiver.worker)
+            port = receiver.server.server_port
+            for child in child_workspaces:
+                child.upstream["endpoint"] = "http://127.0.0.1:%d" % port
+                with child.framework() as fw:
+                    client = CascadeRuntime(fw)
+                    ack = client.step()
+                    self.assertTrue(ack["accepted"])
+            self.assertEqual(set(top.child_statuses()), {"cell-a", "cell-b"})
+            self.assertEqual(top.child_statuses()["cell-a"]["report"]["node_attributes"]["cell_id"], "cell-a")
+
+    @patch.dict(os.environ, ROOT_TO_LINE="root-key", LINE_TO_CELL="line-key")
+    def test_explicit_bidirectional_streams_relay_three_levels(self):
+        top_base = Workspace.init(self.root / "top", "hq", 1)
+        top_spec = dict(top_base.spec)
+        top_spec["identity"] = {"role": "hub", "site": "factory-a"}
+        top_spec["cascade"] = {
+            "streams": {"mode": "downstream", "downstream": [
+                {"id": "line", "level": 2, "token_env": "ROOT_TO_LINE"},
+            ]},
+            "listen": {"host": "127.0.0.1", "port": 0},
+        }
+        top = Workspace(top_base.home, top_spec)
+
+        mid_base = Workspace.init(self.root / "middle", "line", 2)
+        mid_spec = dict(mid_base.spec)
+        mid_spec["identity"] = {"role": "line", "site": "factory-a", "line": "line-01"}
+        mid_spec["cascade"] = {
+            "streams": {
+                "mode": "bidirectional",
+                "upstream": {"id": "hq", "level": 1,
+                             "endpoint": "http://127.0.0.1:0", "token_env": "ROOT_TO_LINE"},
+                "downstream": [
+                    {"id": "cell", "level": 3, "token_env": "LINE_TO_CELL"},
+                ],
+            },
+            "listen": {"host": "127.0.0.1", "port": 0},
+        }
+        middle = Workspace(mid_base.home, mid_spec)
+
+        cell_base = Workspace.init(self.root / "cell", "cell", 3)
+        cell_spec = dict(cell_base.spec)
+        cell_spec["identity"] = {"role": "cell", "site": "factory-a", "cell": "cell-01"}
+        cell_spec["cascade"] = {"streams": {"mode": "upstream", "upstream": {
+            "id": "line", "level": 2, "endpoint": "http://127.0.0.1:0",
+            "token_env": "LINE_TO_CELL",
+        }}}
+        cell = Workspace(cell_base.home, cell_spec)
+
+        with top.framework() as top_fw, CascadeRuntime(top_fw) as top_listener:
+            mid_spec["cascade"]["streams"]["upstream"]["endpoint"] = (
+                "http://127.0.0.1:%d" % top_listener.server.server_port)
+            middle = Workspace(mid_base.home, mid_spec)
+            with middle.framework() as mid_fw:
+                mid_listener = CascadeRuntime(mid_fw)
+                mid_listener.parent = None  # Drive each stream explicitly in the test.
+                with mid_listener:
+                    cell_spec["cascade"]["streams"]["upstream"]["endpoint"] = (
+                        "http://127.0.0.1:%d" % mid_listener.server.server_port)
+                    cell = Workspace(cell_base.home, cell_spec)
+                    with cell.framework() as cell_fw:
+                        leaf_ack = CascadeRuntime(cell_fw).step()
+                    self.assertTrue(leaf_ack["accepted"])
+                    leaf_report = mid_fw.child_statuses()["cell"]["report"]
+                    self.assertEqual(leaf_report["node_attributes"]["cell"], "cell-01")
+
+                    upper_ack = CascadeRuntime(mid_fw).step()
+                    self.assertTrue(upper_ack["accepted"])
+            middle_report = top_fw.child_statuses()["line"]["report"]
+            self.assertEqual(middle_report["node_attributes"]["line"], "line-01")
+            self.assertEqual(middle_report["level"], 2)
+
     def test_web_missing_required_and_optional_children(self):
         self.ws.children.update(required={"level": 4}, optional={"level": 4, "required": False})
         handler = object.__new__(OtaHandler)

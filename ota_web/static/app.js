@@ -211,7 +211,7 @@ async function api(path, body) {
   var token = sessionStorage.getItem("ota.token");
   if (token) headers.Authorization = "Bearer " + token;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  var r = await fetch("/api/" + path, {
+  var r = await fetch("/api/ota/" + path, {
     method: body === undefined ? "GET" : "POST", headers: headers,
     body: body === undefined ? undefined : JSON.stringify(body)
   });
@@ -1295,10 +1295,8 @@ function openInstance(id) {
   openDrawer("实例 " + id, i.device_type + " · " + (ds.member_snapshot || []).length + " 台设备", body, foot);
 }
 
-var TYPE_FIELDS = {
-  mcu_firmware: "robot-mcu-v2", linux_package: "robot-mcu-v2",
-  device_driver: "robot-mcu-v2", kernel: "robot-mcu-v2"
-};
+// OTA type IDs and device models are configuration data. The UI never
+// enumerates a framework-owned type list.
 var programActions = {query: "查询", pause: "暂停", resume: "恢复", cancel: "取消",
                       on_failure: "失败回调", finalize: "收尾回调"};
 
@@ -1587,14 +1585,14 @@ function instanceForm(inst) {
   var ptr = inst.target_version_ptr || {};
   var h = '<div class="form-grid">' +
     '<div class="field"><label>实例 ID</label><input class="input" id="f-id" value="' + esc(inst.instance_id || "") + '"' +
-    (editing ? " readonly" : "") + ' placeholder="inst-robot-mcu-v2"></div>' +
-    '<div class="field"><label>设备类型</label><input class="input" id="f-devtype" value="' + esc(inst.device_type || "robot-mcu-v2") + '" placeholder="robot-mcu-v2"></div>' +
-    '<div class="field"><label>类型模板</label><select class="select" id="f-type">' + (typeOpts || '<option value="mcu_firmware">mcu_firmware</option>') + "</select></div>" +
-    '<div class="field"><label>版本集</label><input class="input" id="f-vs" value="' + esc(ptr.version_set || Object.keys(vsList)[0] || "vs-robot-mcu") + '"></div>' +
+    (editing ? " readonly" : "") + ' placeholder="instance-id"></div>' +
+    '<div class="field"><label>设备型号 / 系列</label><input class="input" id="f-devtype" value="' + esc(inst.device_type || "") + '" placeholder="device-model-or-family"></div>' +
+    '<div class="field"><label>类型模板</label><select class="select" id="f-type">' + (typeOpts || '<option value="">请先创建类型模板</option>') + "</select></div>" +
+    '<div class="field"><label>版本集</label><input class="input" id="f-vs" value="' + esc(ptr.version_set || Object.keys(vsList)[0] || "vs-default") + '"></div>' +
     '<div class="field"><label>初始目标版本</label><input class="input" id="f-ver" value="' + esc(ptr.version || "1.0.0") + '"' +
     (editing ? " readonly" : "") + '><div class="hint">' + (editing ? "目标版本只能由切换单推进，配置不可覆盖" : "必须已发布，否则建单会被拒绝") + "</div></div>" +
     '<div class="field"><label>工件哈希</label><input class="input" id="f-hash" value="' + esc(ptr.artifact_hash || "") + '" placeholder="留空取版本档" ' + (editing ? "readonly" : "") + "></div>" +
-    '<div class="field"><label>脚本集 ID</label><input class="input" id="f-scripts" value="' + esc(sr.script_set_id || ("scripts-" + (inst.type_id || "mcu") + "-v2")) + '"></div>' +
+    '<div class="field"><label>脚本集 ID</label><input class="input" id="f-scripts" value="' + esc(sr.script_set_id || ("scripts-" + (inst.type_id || "default") + "-v1")) + '"></div>' +
     '<div class="field"><label>脚本版本</label><input class="input" id="f-scriptver" value="' + esc(sr.script_version || "1.0.0") + '"></div>' +
     '<div class="field full"><label>程序目录（可选）</label><input class="input" id="f-dir" value="' + esc(sr.script_dir || "") + '"></div>' +
     '<div class="field full"><label>脚本哈希</label><input class="input" id="f-script-hash" value="' +
@@ -1941,11 +1939,11 @@ function resolveVersionModal() {
   S.archives.forEach(function (a) { vs[a.version_set_id] = 1; });
   var opts = Object.keys(vs).map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + "</option>"; }).join("");
   var body = '<div class="form-grid"><div class="field"><label>版本集</label><select class="select" id="res-vs">' +
-    (opts || '<option value="vs-robot-mcu">vs-robot-mcu</option>') + "</select></div>" +
+    (opts || '<option value="vs-default">vs-default</option>') + "</select></div>" +
     '<div class="field"><label>策略</label><select class="select" id="res-policy"><option value="latest">latest</option>' +
     '<option value="exact">exact</option></select></div>' +
     '<div class="field full"><label>版本（exact 时必填）</label><input class="input" id="res-ver" placeholder="2.0.0"></div>' +
-    '<div class="field full"><label>设备类型（可选）</label><input class="input" id="res-dev" placeholder="robot-mcu-v2"></div></div>' +
+    '<div class="field full"><label>设备类型（可选）</label><input class="input" id="res-dev" placeholder="device-model-or-family"></div></div>' +
     '<div id="res-result" class="code-block" style="margin-top:12px">尚未解析</div>';
   openModal({
     title: "版本集解析", body: body,
@@ -1979,7 +1977,7 @@ function gcVersionModal() {
   S.archives.forEach(function (a) { vs[a.version_set_id] = 1; });
   var opts = Object.keys(vs).map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + "</option>"; }).join("");
   var body = '<div class="form-grid"><div class="field"><label>版本集</label><select class="select" id="gc-vs">' +
-    (opts || '<option value="vs-robot-mcu">vs-robot-mcu</option>') + "</select></div>" +
+    (opts || '<option value="vs-default">vs-default</option>') + "</select></div>" +
     '<div class="field"><label>保留数量</label><input class="input" id="gc-retain" type="number" min="1" value="5"></div>' +
     '<div class="field full"><label>保护版本（逗号分隔）</label><input class="input" id="gc-protect" placeholder="2.0.0"></div></div>' +
     '<p class="faint" style="font-size:11.5px;margin-top:6px">回收不可变版本档；目标版本与保护版本不会被删除。</p>';
@@ -2059,7 +2057,7 @@ function renderRunRows() {
 function createRun(instId, preset) {
   var inst = S.instances.filter(function (i) { return i.instance_id === instId; })[0];
   if (!inst) { toast("err", "实例不存在", instId); return; }
-  var vs = (inst.target_version_ptr || {}).version_set || "vs-robot-mcu";
+  var vs = (inst.target_version_ptr || {}).version_set || "vs-default";
   var versions = S.archives.filter(function (a) { return a.version_set_id === vs; })
     .map(function (a) { return a.version; });
   var opts = versions.map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + "</option>"; }).join("");
@@ -2859,7 +2857,7 @@ function newConfigFileModal() {
   var body = '<div class="form-grid"><div class="field"><label>类别</label>' +
     '<select class="select" id="nc-kind">' + kinds + "</select></div>" +
     '<div class="field"><label>新名称（不含扩展名）</label>' +
-    '<input class="input" id="nc-name" placeholder="mcu_firmware-v3"></div>' +
+    '<input class="input" id="nc-name" placeholder="vendor.package-x-v3"></div>' +
     '<div class="field full"><label>以现有文件为模板</label>' +
     '<select class="select" id="nc-src"></select>' +
     '<div class="hint">选择后会把该文件内容填入编辑器，改完名称再保存。</div></div></div>';
@@ -3067,8 +3065,8 @@ function typeTemplateForm(t, sch) {
     "建好后不建议改。</p><div class=\"form-grid\">";
   h += '<div class="field"><label>类型 ID</label><input class="input" id="t-id" value="' +
     esc(t.type_id || "") + '"' + (editing ? " readonly" : "") +
-    ' placeholder="mcu_firmware"><div class="hint">' +
-    (editing ? "文件名即类型 ID，改名等于新建一种类型" : "小写字母开头，只含小写字母、数字、下划线") +
+    ' placeholder="vendor.package-x"><div class="hint">' +
+    (editing ? "文件名即类型 ID，改名等于新建一种类型" : "配置定义的安全标识符，可使用字母、数字、点、短横线与下划线") +
     "</div></div>";
   h += '<div class="field"><label>基于规则版本</label><select class="select" id="t-rv">' +
     (sch.rule_versions || ["1.0.0"]).map(function (v) {
@@ -3157,6 +3155,10 @@ function typeTemplateForm(t, sch) {
       };
     }), curEnt) +
     '<div class="hint" style="margin-top:6px">带 * 的是元规则模板强制的入口（缺了校验直接失败）</div></div>';
+  h += '<div class="form-sec"><h3>业务扩展字段</h3>' +
+    '<p>可放入本类型专属的 JSON 对象。核心会保留字段并随迁移包传递，不会解释其安装语义。</p>' +
+    '<textarea class="textarea" id="t-ext" rows="6" aria-label="类型业务扩展字段">' +
+    esc(JSON.stringify(t.extensions || {}, null, 2)) + '</textarea></div>';
 
   return h;
 }
@@ -3213,6 +3215,15 @@ async function saveTypeTemplate(editing) {
     f["range_" + k + "_max"] = $("t-r-" + k + "-max").value;
     f["range_" + k + "_default"] = $("t-r-" + k + "-default").value;
   });
+  try {
+    f.extensions = JSON.parse($("t-ext").value || "{}");
+    if (!f.extensions || Array.isArray(f.extensions) || typeof f.extensions !== "object") {
+      throw new Error("扩展字段必须是 JSON 对象");
+    }
+  } catch (e) {
+    formMsg("t-msg", "扩展字段 JSON 无效：" + e.message);
+    return;
+  }
   btn.disabled = true;
   btn.textContent = "校验中…";
   try {
@@ -3695,7 +3706,7 @@ function uploadVersionModal() {
     '<div class="field full"><label>manifest JSON 文件</label>' +
     '<input class="input" type="file" id="uv-file" accept=".json,application/json"></div>' +
     '<div class="field"><label>保存文件名</label>' +
-    '<input class="input" id="uv-name" placeholder="mcu_firmware-2.1.0.json"></div>' +
+    '<input class="input" id="uv-name" placeholder="vendor.package-x-2.1.0.json"></div>' +
     '<div class="field"><label class="hint" style="display:flex;gap:6px;align-items:center">' +
     '<input type="checkbox" id="uv-pub" checked> 保存后立即发布到版本库</label></div></div>' +
     '<div id="uv-msg" class="code-block" style="margin-top:10px;display:none;white-space:pre-wrap"></div>' +
@@ -3964,6 +3975,20 @@ function renderSystem() {
     "<dt>通知</dt><dd>" + esc(c.notifier || "—") + "</dd>" +
     "<dt>审计导出</dt><dd><button class=\"btn btn-sm\" data-action=\"export-audit\">导出批次 JSON</button></dd>" +
     "</dl></div></div>";
+  var meta = S.meta || {};
+  var identity = meta.identity || {};
+  var identityText = Object.keys(identity).sort().map(function (key) {
+    return '<span class="mono">' + esc(key) + ' = ' + esc(String(identity[key])) + '</span>';
+  }).join(' · ') || '未配置';
+  var streamNames = {disabled: '已关闭', upstream: '仅向上汇报',
+    downstream: '仅接收下级', bidirectional: '双向'};
+  var streamMode = streamNames[meta.stream_mode] || meta.stream_mode || '未配置';
+  h += '<div class="card"><div class="card-head"><h2>运行节点身份</h2>' +
+    '<span class="sub">来自当前工作空间配置</span></div><div class="card-body"><dl class="kv-grid">' +
+    '<dt>节点</dt><dd>' + esc(meta.node || '—') + ' · L' + esc(String(meta.level || '—')) + '</dd>' +
+    '<dt>级联方向</dt><dd>' + esc(streamMode) + '</dd>' +
+    '<dt>识别属性</dt><dd>' + identityText + '</dd>' +
+    '</dl></div></div>';
   h += '<div class="card"><div class="card-head"><h2>错误码目录</h2><span class="sub">按严重级别分类</span></div>' +
     '<div class="card-body"><div class="toolbar">' +
     '<input class="input sm" id="code-search" placeholder="搜索错误码 / 说明" value="' + esc(S.filters.code) + '" style="width:240px">' +
@@ -4347,7 +4372,7 @@ function openSettings(hint) {
   });
   $("test-conn").addEventListener("click", function () {
     var t = $("set-token") ? $("set-token").value.trim() : (sessionStorage.getItem("ota.token") || "");
-    fetch("/api/health", { headers: t ? { Authorization: "Bearer " + t } : {} })
+    fetch("/api/ota/health", { headers: t ? { Authorization: "Bearer " + t } : {} })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d.ok) toast("ok", "连接正常", "节点 " + d.data.node + " · L" + d.data.level + " · " + (d.data.writable ? "可写" : "只读"));

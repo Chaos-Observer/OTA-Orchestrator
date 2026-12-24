@@ -265,6 +265,19 @@ def validate_content(config_root: str, kind: str, name: str,
             if tt.type_id != stem:
                 errors = errors + ["type_id(%s) 与文件名(%s) 不一致"
                                    % (tt.type_id, stem)]
+            # Linux can distinguish names that collide on Windows. Reject a
+            # second case-insensitive ID so one config tree has portable meaning.
+            type_dir = os.path.dirname(target)
+            for sibling in os.listdir(type_dir) if os.path.isdir(type_dir) else []:
+                if not sibling.casefold().endswith(".yaml"):
+                    continue
+                sibling_path = os.path.join(type_dir, sibling)
+                sibling_stem = sibling[:-5]
+                if (sibling_stem.casefold() == stem.casefold()
+                        and sibling_stem != stem):
+                    errors = errors + ["type_id(%s) 与现有类型 %s 大小写冲突"
+                                       % (stem, sibling_stem)]
+                    break
         elif kind == "instance":
             inst = load_instance(tmp)
             ident = inst.instance_id

@@ -95,6 +95,20 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(summary["other_reasons"], 9)
         self.assertEqual(len(summary["issues"]), MAX_ISSUES)
 
+    def test_report_preserves_runtime_attributes_and_rejects_nested_values(self):
+        edge = make_framework(2, "edge", state_root=str(self.root / "edge"),
+                              node_attributes={"role": "edge", "site": "factory-a", "line": 1})
+        root = make_framework(1, "root", state_root=str(self.root / "root"))
+        self.addCleanup(edge.close)
+        self.addCleanup(root.close)
+        frame = edge.cascade_report("SUCCESS")
+        self.assertEqual(frame["node_attributes"]["site"], "factory-a")
+        self.assertTrue(root.receive_report(frame)["accepted"])
+        self.assertEqual(root.store.load_child_views_meta()["edge"]["report"]["node_attributes"]["line"], 1)
+        bad = dict(frame, node_attributes={"nested": {"unsafe": True}}, sequence=frame["sequence"] + 1)
+        with self.assertRaises(ValueError):
+            root.receive_report(bad)
+
     def test_invalid_frame_cannot_change_parent(self):
         edge, root = self.node(2, "edge"), self.node(1, "root")
         frame = edge.cascade_report("DEGRADED")

@@ -101,6 +101,8 @@ def snapshot(fw, *, emit=False, aggregate=None):
                 issues.append(_issue(fw.node_id, status, "节点报告异常"))
                 total += 1
         result = dict(protocol=1, node_id=fw.node_id, level=fw.level, status=status,
+                      node_attributes=dict(getattr(fw, "node_attributes", {}) or {}),
+                      stream_mode=getattr(getattr(fw, "workspace", None), "stream_mode", "disabled"),
                       counts={key: counts[key] for key in COUNT_KEYS}, issue_count=total)
         if total:
             result["issues"] = issues[:MAX_ISSUES]
@@ -115,10 +117,18 @@ def snapshot(fw, *, emit=False, aggregate=None):
 def _validate(parent, frame):
     required = {"protocol", "node_id", "level", "sequence", "status", "counts", "issue_count"}
     if (not isinstance(frame, dict) or not required.issubset(frame)
-            or set(frame) - required - {"issues", "reasons", "other_reasons"}
+            or set(frame) - required - {"issues", "reasons", "other_reasons",
+                                        "node_attributes", "stream_mode"}
             or type(frame["protocol"]) is not int or frame["protocol"] != 1):
         raise ValueError("级联报告格式错误")
     node = frame["node_id"]
+    from .identity import normalize_node_attributes
+    try:
+        normalize_node_attributes(frame.get("node_attributes", {}))
+    except ValueError as exc:
+        raise ValueError("node_attributes is invalid") from exc
+    if "stream_mode" in frame and frame["stream_mode"] not in ("disabled", "push", "upstream", "downstream", "bidirectional"):
+        raise ValueError("stream_mode is invalid")
     if (not isinstance(node, str) or not node.strip() or node == parent.node_id
             or type(frame["level"]) is not int or frame["level"] <= parent.level):
         raise ValueError("级联来源或层级无效")

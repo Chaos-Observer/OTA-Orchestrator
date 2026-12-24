@@ -37,9 +37,8 @@ def body_limit(path: str) -> int:
         return MAX_CONFIG_BODY
     return MAX_BODY
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-# 类型模板的 type_id 比通用 id 更严：它同时是文件名（types/<id>.yaml）
-# 和实例里的引用键，大写与点号会让 Linux/Windows 上的行为不一致。
-_TYPE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+# 类型 ID 是类型模板文件名，也是实例和版本档的引用键。
+# 允许业务命名，但限制为跨平台安全的单一路径组件。
 
 
 def safe_id(value: Any, what: str) -> str:
@@ -324,18 +323,38 @@ class OtaHandler(BaseHTTPRequestHandler):
         if not self.state.writable:
             raise ApiError(403, "服务为只读模式（启动时加 --writable 开启写操作）")
 
+    @staticmethod
+    def _api_path(path: str) -> str:
+        """Normalize both legacy ``/api/<resource>`` and versioned ``/api/ota/<resource>``.
+
+        ``/api/ota`` is a compatibility namespace, not a second implementation.
+        Keeping one internal resource path prevents body limits, auth and routing
+        from drifting between the two public forms.
+        """
+        if path.startswith("/api/"):
+            path = path[5:]
+        elif path == "/api":
+            path = ""
+        if path == "ota":
+            return ""
+        if path.startswith("ota/"):
+            path = path[4:]
+        # Treat a trailing slash as presentation detail, while preserving the
+        # root namespace itself.
+        return path.rstrip("/")
+
     def _dispatch(self, method: str) -> None:
         try:
             self._auth()
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(p.query).items()}
-            rel = path[5:] if path.startswith("/api/") else path
+            rel = self._api_path(path)
             body = self._body(body_limit(rel)) if method == "POST" else {}
             if method == "POST":
                 self._check_write_request()
-            if path.startswith("/api/"):
-                result = self._api(method, path[5:], query, body)
+            if path.startswith("/api/") or path == "/api":
+                result = self._api(method, rel, query, body)
                 self._send(200, {"ok": True, "data": result})
             elif method == "GET" and (path == "/" or path == "/index.html"):
                 self._static("index.html")
@@ -380,8 +399,8 @@ class OtaHandler(BaseHTTPRequestHandler):
             self._auth()
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
-            if path.startswith("/api/"):
-                self._api("GET", path[5:], {}, {})
+            if path.startswith("/api/") or path == "/api":
+                self._api("GET", self._api_path(path), {}, {})
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -415,6 +434,9 @@ class OtaHandler(BaseHTTPRequestHandler):
                     "token_required": bool(self.state.token),
                     "config_root": self.state.config_root,
                     "state_root": self.state.state_root,
+                    "api_base": "/api/ota",
+                    "identity": getattr(fw, "node_attributes", {}),
+                    "stream_mode": getattr(getattr(fw, "workspace", None), "stream_mode", "disabled"),
                     "features": {
                         **self._execution_features(fw),
                         "audit": True, "bundle": True, "simulation": bool(SCENARIOS),
@@ -557,6 +579,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                         "writable": self.state.writable,
                         "config_root": self.state.config_root,
                         "state_root": self.state.state_root,
+                        "identity": getattr(fw, "node_attributes", {}),
+                        "stream_mode": getattr(getattr(fw, "workspace", None), "stream_mode", "disabled"),
                         "audit_chain": chain_ok,
                         # total_events 而不是 count()：轮转后 count() 只是活动段，
                         # 界面上写"审计事件 N"会把封存段的历史说成不存在。
@@ -903,10 +927,10 @@ class OtaHandler(BaseHTTPRequestHandler):
             if path == "config/instances":
                 # 创建/更新实例配置：写 YAML 前先校验，锁定实例禁止覆盖
                 from ota.rules import (load_rule_template, load_type_template,
-                                    validate_instance)
+                                    validate_instance, validate_type_id)
                 import yaml
                 iid = safe_id(b.get("instance_id"), "instance_id")
-                tid = safe_id(b.get("type_id"), "type_id")
+                tid = validate_type_id(b.get("type_id"))
                 root = self.state.config_root
                 rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
                 tt_path = os.path.join(root, "types", tid + ".yaml")
@@ -922,7 +946,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                     instance_id=iid, device_type=b.get("device_type", ""),
                     type_id=tid,
                     target_version_ptr=TargetVersionPtr(
-                        version_set=b.get("version_set", "vs-robot-mcu"),
+                        version_set=b.get("version_set", "vs-default"),
                         version=b.get("version", "1.0.0"),
                         artifact_hash=b.get("artifact_hash", "")),
                     script_ref=ScriptRef(
@@ -1348,6 +1372,8 @@ class OtaHandler(BaseHTTPRequestHandler):
         返回 (doc, 文件名, 警告)。警告用于"填了但框架不读"的字段 —— 表单允许
         填，但必须当场告诉用户它没作用，而不是让他以为配上了。
         """
+        from ota.rules import validate_type_id
+
         warns: List[str] = []
         def s_(k, default=""):
             v = f.get(k)
@@ -1420,8 +1446,10 @@ class OtaHandler(BaseHTTPRequestHandler):
         tid = s_("type_id")
         if not tid:
             raise ApiError(400, "缺少 type_id")
-        if not _TYPE_ID_RE.match(tid):
-            raise ApiError(400, "type_id 必须以小写字母开头，只含小写字母、数字与下划线（它是文件名）：%r" % tid)
+        try:
+            tid = validate_type_id(tid)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
         name = name or tid
 
         entrypoints = [e for e in list_("script_entrypoints")]
@@ -1447,7 +1475,11 @@ class OtaHandler(BaseHTTPRequestHandler):
         if b_("monotonic_version_required"):
             pre["monotonic_version_required"] = True
 
+        extensions = f.get("extensions", {})
+        if not isinstance(extensions, dict):
+            raise ApiError(400, "extensions must be an object")
         doc = {
+            **extensions,
             "type_id": tid,
             "based_on_rule_version": s_("based_on_rule_version", "1.0.0"),
             "artifact_format": s_("artifact_format"),
@@ -1590,6 +1622,7 @@ class OtaHandler(BaseHTTPRequestHandler):
             },
             # 类型模板八项声明的**规范名**：规则模板的勾选项只能从这里来。
             "declarations": list(TYPE_DECLARATION_KEYS),
+            "allow_custom_declarations": True,
             "existing_types": existing,
             "suggest": {k: pick(k) for k in seen},
             # 默认策略范围：取现有类型模板里最宽松的一档，作为新建时的起点。

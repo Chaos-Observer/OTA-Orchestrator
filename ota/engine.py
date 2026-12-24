@@ -96,12 +96,15 @@ class Framework:
     def __init__(self, level: int, store: Store, audit: AuditLog,
                  node_id: str = "", clock: Callable[[], float] = time.time,
                  stale_after: float = 0.0,
-                 notifier: Optional[Notifier] = None):
+                 notifier: Optional[Notifier] = None,
+                 node_attributes: Optional[Dict] = None):
         self.workspace = None
         self.level = level
         self.store = store
         self.audit = audit
         self.node_id = node_id or ("L%d" % level)
+        from .identity import normalize_node_attributes
+        self.node_attributes = normalize_node_attributes(node_attributes)
         self.clock = clock
         self.child_views: Dict[str, str] = {}  # 子节点 ID -> 汇总状态
         self.view_status: str = "UNKNOWN"

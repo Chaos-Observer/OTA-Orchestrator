@@ -1286,7 +1286,7 @@ def s19():
 
         # ---- 3. 表单校验：错误必须指回字段 ----
         for bad, why, token in (
-            (dict(tf, type_id="E2E-BAD"), "类型 ID 大写被拒", "小写字母"),
+            (dict(tf, type_id="NUL"), "类型 ID 拒绝跨平台保留名", "safe, portable"),
             (dict(tf, range_timeout_sec_min="900"), "最小>最大被拒", "不能大于最大值"),
             (dict(tf, range_retry_count_default="9"), "默认值越界被拒", "必须落在"),
             # 只勾 apply_update：缺的是强制项 precheck。注意不能只用 ["precheck"] ——
@@ -1299,7 +1299,7 @@ def s19():
                                  "fields": bad, "operator": "e2e"}, port=port)
             err = body.get("error") or ""
             check(code == 400 and token in err, why, err[:90])
-        check(not os.path.isfile(os.path.join(cfg, "types", "E2E-BAD.yaml")),
+        check(not os.path.isfile(os.path.join(cfg, "types", "NUL.yaml")),
               "被拒的提交没有留下文件", "")
 
         # ---- 4. 表单改规则模板：没在表单上的契约必须原样保留 ----

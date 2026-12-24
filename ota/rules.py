@@ -7,6 +7,7 @@
 
 import json
 import os
+import re
 from typing import Dict, List
 
 import yaml
@@ -20,6 +21,23 @@ from .models import (
 
 class ConfigError(ValueError):
     """配置校验失败。"""
+
+
+TYPE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_WINDOWS_RESERVED_TYPE_IDS = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+    *("COM%d" % n for n in range(1, 10)),
+    *("LPT%d" % n for n in range(1, 10)),
+}
+
+
+def validate_type_id(value):
+    """Return a portable type ID suitable for config filenames and references."""
+    if (not isinstance(value, str) or not TYPE_ID_RE.fullmatch(value)
+            or value.endswith(".")
+            or value.split(".", 1)[0].upper() in _WINDOWS_RESERVED_TYPE_IDS):
+        raise ConfigError("type_id must be a safe, portable non-empty identifier")
+    return value
 
 
 def _build(cls, raw: Dict):
@@ -62,11 +80,30 @@ def load_rule_template(path: str) -> RuleTemplate:
 
 def load_type_template(path: str) -> TypeTemplate:
     d = _load_file(path)
+    type_id = validate_type_id(d.get("type_id"))
+    known = {
+        "type_id", "based_on_rule_version", "artifact_format", "hash_algorithm",
+        "preconditions", "apply_method", "rollback_method", "self_accept_probe",
+        "allowed_strategy_range", "script_entrypoints", "verification", "extensions",
+    }
+    extensions = d.get("extensions", {})
+    if extensions is None:
+        extensions = {}
+    if not isinstance(extensions, dict):
+        raise ConfigError("type template extensions must be an object")
+    collisions = sorted(set(extensions) & known)
+    if collisions:
+        raise ConfigError("extensions cannot replace standard declarations: " + ", ".join(collisions))
+    extensions = {**{k: v for k, v in d.items() if k not in known}, **extensions}
+    try:
+        json.dumps(extensions, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("type template extensions must be JSON data") from exc
     return TypeTemplate(
-        type_id=d["type_id"],
+        type_id=type_id,
         based_on_rule_version=d.get("based_on_rule_version", "1.0.0"),
-        artifact_format=d["artifact_format"],
-        hash_algorithm=d["hash_algorithm"],
+        artifact_format=d.get("artifact_format", "opaque"),
+        hash_algorithm=d.get("hash_algorithm", "sha256"),
         preconditions=d.get("preconditions", {}),
         apply_method=d.get("apply_method", {}),
         rollback_method=d.get("rollback_method", {}),
@@ -74,11 +111,13 @@ def load_type_template(path: str) -> TypeTemplate:
         allowed_strategy_range=d.get("allowed_strategy_range", {}),
         script_entrypoints=d.get("script_entrypoints", []),
         verification=d.get("verification", {"method": "hash"}),
+        extensions=extensions,
     )
 
 
 def load_instance(path: str) -> Instance:
     d = _load_file(path)
+    d["type_id"] = validate_type_id(d.get("type_id"))
     directory = d.get("script_ref", {}).get("script_dir", "")
     if isinstance(directory, str) and directory.startswith("@config/"):
         root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
@@ -120,10 +159,11 @@ def load_instance(path: str) -> Instance:
 
 def load_archive(path: str) -> VersionArchive:
     d = _load_file(path)
+    type_id = validate_type_id(d.get("type_id"))
     return VersionArchive(
         version_set_id=d["version_set_id"],
         version=d["version"],
-        type_id=d["type_id"],
+        type_id=type_id,
         artifact_list=d.get("artifact_list", []),
         manifest_hash=d.get("manifest_hash", ""),
         compatibility=d.get("compatibility", {}),
@@ -160,9 +200,11 @@ def validate_type_template(tt: TypeTemplate, rules: RuleTemplate) -> List[str]:
         "self_accept_probe": tt.self_accept_probe,
         "allowed_strategy_range": tt.allowed_strategy_range,
         "script_entrypoints": tt.script_entrypoints,
+        "verification": tt.verification,
+        **(tt.extensions or {}),
     }
     for key in required:
-        if key in fields and not fields[key]:
+        if key not in fields or not fields[key]:
             errors.append("类型模板缺少必需声明: " + key)
     # 强制 precheck（审查 SWUpdate 后加入）
     for entry in rules.required_script_entrypoints:
@@ -320,12 +362,13 @@ def validate_contract(rules: RuleTemplate) -> List[str]:
 
     # 声明的名字必须真的存在。否则拼错的项在 validate_type_template 里
     # 走 `if key in fields` 分支被静默跳过 —— 用户以为加了一道要求，实际没有。
-    declared = list((rules.type_template_schema or {}).get("required_declarations") or [])
-    unknown = [k for k in declared if k not in TYPE_DECLARATION_KEYS]
-    if unknown:
-        errors.append("未知的类型声明项（拼写错误？）: " + "、".join(unknown))
+    schema = rules.type_template_schema or {}
+    if schema.get("allow_custom_declarations", True) is False:
+        declared = list(schema.get("required_declarations") or [])
+        unknown = [k for k in declared if k not in TYPE_DECLARATION_KEYS]
+        if unknown:
+            errors.append("Unknown type declaration (possible typo): " + ", ".join(unknown))
 
-    # 入口名同样必须是框架真有的七个之一，否则类型模板永远无法满足它。
     from .script_contract import ENTRYPOINTS
     for label, ents in (("required_script_entrypoints",
                          rules.required_script_entrypoints or []),

@@ -9,6 +9,7 @@ cascade:
     - network
 categories:
   can:
+    production_adapter_ready: false
     folder: CAN
     instance: field-glove-can
     device_type: field-glove-can
@@ -20,6 +21,7 @@ categories:
       tx_id: 18
       rx_id: 19
   uart:
+    production_adapter_ready: false
     folder: UART
     instance: field-gripper-uart
     device_type: field-gripper-uart
@@ -31,19 +33,20 @@ categories:
       baud: 115200
       protocol: ymodem
   deb:
+    production_adapter_ready: false
     folder: DEB
     instance: field-puppeteer-deb
     device_type: field-linux-host
     type_id: linux_package
     transport: ssh
     hw_model: field-linux-host
-    adapter_ready: false
     params:
       host: CONFIGURE_ME
       package_manager: dpkg
-      service: puppeteer
       adapter_ready: false
+      service: puppeteer
   usb:
+    production_adapter_ready: false
     folder: USB
     instance: field-glove-usb
     device_type: field-glove-usb
@@ -56,13 +59,13 @@ categories:
       dfu_pid: DF11
       app_start_addr: '0x08006000'
   network:
+    production_adapter_ready: false
     folder: 网口
     instance: field-aiplc-network
     device_type: field-aiplc-network
     type_id: network_bundle
     transport: network
     hw_model: field-aiplc-network
-    adapter_ready: false
     params:
       host: CONFIGURE_ME
       protocol: udp

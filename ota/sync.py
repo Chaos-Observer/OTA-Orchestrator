@@ -109,7 +109,12 @@ class CascadeRuntime:
         self.server = self.worker = self.listener = None
         self.stop = threading.Event()
         self.interval = self.cfg.get("interval_sec", 5)
-        if self.parent:
+        self.disabled = (getattr(self.ws, "streams_configured", False)
+                         and self.ws.stream_mode == "disabled")
+        if self.disabled:
+            return
+        if self.parent and (not getattr(self.ws, "streams_configured", False)
+                            or self.ws.stream_mode in ("upstream", "bidirectional")):
             self.token = _token(self.parent)
             self.url = urlsplit(self.parent.get("endpoint", ""))
             if (not self.url.hostname or self.url.username or self.url.path not in ("", "/")
@@ -122,8 +127,13 @@ class CascadeRuntime:
                 self.context = ssl.create_default_context(cafile=self.ws.home / ca if ca else None)
             elif self.url.hostname not in LOCAL:
                 raise ValueError("跨机上报需要 HTTPS")
-            if any(_token(c) == self.token for c in self.ws.children.values()):
-                raise ValueError("上下级链路需要不同的令牌")
+            validate_downstream = (
+                not getattr(self.ws, "streams_configured", False)
+                or self.ws.stream_mode in ("downstream", "bidirectional")
+            )
+            if (validate_downstream and
+                    any(_token(c) == self.token for c in self.ws.children.values())):
+                raise ValueError("下级节点链路要使用不同令牌")
 
     def _post(self, payload):
         args = (self.url.hostname, self.port)
@@ -144,6 +154,11 @@ class CascadeRuntime:
             conn.close()
 
     def step(self):
+        explicit = getattr(self.ws, "streams_configured", False)
+        mode = getattr(self.ws, "stream_mode", "push" if self.parent else "disabled")
+        if explicit and mode not in ("upstream", "bidirectional"):
+            return dict(disabled=True, reason="upstream_not_enabled",
+                        node_id=self.fw.node_id, stream_mode=mode)
         if not self.parent:
             return
         fw = self.fw
@@ -192,12 +207,18 @@ class CascadeRuntime:
             self.stop.wait(min(self.interval * (2 ** min(failures, 4)), max(30, self.interval)))
 
     def __enter__(self):
-        if "listen" in self.cfg:
+        mode = getattr(self.ws, "stream_mode", "push" if self.parent else "disabled")
+        explicit = getattr(self.ws, "streams_configured", False)
+        needs_upstream = mode in ("upstream", "bidirectional")
+        needs_downstream = mode in ("downstream", "bidirectional")
+        # New stream declarations are authoritative. Legacy parent/listen fields
+        # retain their previous behavior when no streams block is present.
+        if (not explicit or needs_downstream) and "listen" in self.cfg:
             self.server = _server(self.fw, self.cfg["listen"])
             self.listener = threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True)
             self.listener.start()
             print("[cascade] listening", self.server.server_address, flush=True)
-        if self.parent:
+        if (not explicit or needs_upstream) and self.parent:
             self.worker = threading.Thread(target=self._loop, daemon=True)
             self.worker.start()
         return self
