@@ -1,0 +1,40 @@
+# 网络型设备升级包，设备协议由外部适配器实现
+type_id: network_bundle
+based_on_rule_version: "1.0.0"
+
+artifact_format: opaque_bundle
+hash_algorithm: sha256
+
+preconditions:
+  hardware_models: [field-aiplc-network]
+  min_current_version: "0.0.0"
+  network_reachable: required
+
+apply_method:
+  mode: network_command
+  atomic: false
+
+rollback_method:
+  mode: adapter_defined
+  guarantee: best_effort
+
+self_accept_probe:
+  type: version_query
+  timeout_sec: 60
+
+allowed_strategy_range:
+  timeout_sec: { min: 30, max: 600, default: 180 }
+  retry_count: { min: 0, max: 2, default: 1 }
+  concurrency: { min: 0, max: 100, default: 1 }
+
+verification:
+  method: hash
+
+script_entrypoints:
+  - precheck
+  - fetch_artifacts
+  - build_manifest
+  - apply_update
+  - self_accept
+  - handle_failure
+  - handle_rollback
