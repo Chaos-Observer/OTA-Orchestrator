@@ -118,14 +118,24 @@ class WebState:
                  daemon=None, settings: Optional[Dict[str, Any]] = None,
                  port: int = 0):
         self.workspace = None
-        self.state_root = state_root
+        # Resolve operator-supplied paths once at the boundary.  Relative paths
+        # otherwise depend on the process working directory and make the health
+        # endpoint misleading when a service is started by systemd/Task Scheduler.
+        def absolute_path(value, *, required=False):
+            if value is None or value == "":
+                if required:
+                    raise ValueError("path is required")
+                return ""
+            return os.path.abspath(os.path.expanduser(os.fspath(value)))
+
+        self.state_root = absolute_path(state_root, required=True)
         self.level = level
         self.node_id = node_id
         self.token = token
         self.writable = writable
-        self.script_dir = script_dir
-        self.upper_state = upper_state
-        self.config_root = config_root
+        self.script_dir = absolute_path(script_dir)
+        self.upper_state = absolute_path(upper_state)
+        self.config_root = absolute_path(config_root, required=True)
         from ota.transport import InProcessTransport
         self.transport = transport or InProcessTransport()
         self.notifier = notifier
@@ -154,7 +164,7 @@ class WebState:
             self.writable = True
         else:
             self.writable = bool(self.settings.get("web.writable"))
-        os.makedirs(state_root, exist_ok=True)
+        os.makedirs(self.state_root, exist_ok=True)
 
     def bundle_dir(self) -> str:
         d = os.path.abspath(os.path.join(self.state_root, "bundles"))
@@ -546,6 +556,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return {"status": status, "level": fw.level, "node": fw.node_id,
                         "writable": self.state.writable,
                         "config_root": self.state.config_root,
+                        "state_root": self.state.state_root,
                         "audit_chain": chain_ok,
                         # total_events 而不是 count()：轮转后 count() 只是活动段，
                         # 界面上写"审计事件 N"会把封存段的历史说成不存在。

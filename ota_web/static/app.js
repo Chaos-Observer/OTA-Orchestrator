@@ -1205,6 +1205,8 @@ function renderInstanceRows() {
   list.forEach(function (i) {
     var members = ((i.device_selector || {}).member_snapshot || []);
     var st = i.strategy || {};
+    var script = i.script_ref || {};
+    var rehearsal = script.source === "rehearsal";
     h += '<tr class="clickable" data-open-inst="' + esc(i.instance_id) + '">' +
       '<td><strong>' + esc(i.instance_id) + "</strong><div class=\"sub mono\">" + esc(i.device_type) + "</div></td>" +
       "<td>" + esc(i.type_id) + "</td>" +
@@ -1223,10 +1225,12 @@ function renderInstanceRows() {
       // 锁定要显示成"能被谁理解"的东西：原来是一串 RUN-2026...0003，看的人
       // 只知道"被锁了"，不知道该去哪。这里点一下直接跳到那张切换单。
       "<td>" + (i.locked_by
-        ? '<span class="badge warn">锁定中</span><div class="sub">由 <button class="link" ' +
-          'data-open-run="' + esc(i.locked_by) + '" title="点开这张切换单">' +
-          esc(shortId(i.locked_by)) + "</button> 占用</div>"
-        : badge("SUCCESS", "可用")) + "</td>" +
+        ? '<span class="badge warn">������</span><div class="sub">�� <button class="link" ' +
+          'data-open-run="' + esc(i.locked_by) + '" title="�㿪�����л���">' +
+          esc(shortId(i.locked_by)) + " ռ��</div>"
+        : rehearsal
+          ? badge("UNKNOWN", "�������") + '<div class="sub">�����滻�����ʵ�����</div>'
+          : badge("SUCCESS", "����")) + "</td>" +
       '<td class="num"><div class="row-actions">' +
       '<button class="btn btn-sm" data-action="new-run" data-instance="' + esc(i.instance_id) + '"' + (i.locked_by || !writable() ? " disabled" : "") + ">建单</button>" +
       '<button class="btn btn-sm btn-ghost" data-action="edit-instance" data-id="' + esc(i.instance_id) + '"' + (i.locked_by || !writable() ? " disabled" : "") + ">编辑</button>" +

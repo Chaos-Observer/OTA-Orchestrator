@@ -25,6 +25,16 @@ python -m pip install . ./ota_web   # 同时安装管理端和 ota-web 命令
 
 `ota-manage-framework` 提供编排器、执行器、状态存储、级联和守护循环。`ota-manage-web` 依赖核心包，提供 HTTP API 和静态页面。可单独升级兼容版本的 Web。导入 `ota` 不会启动服务或守护进程。部署配置、业务程序和版本档由使用方提供，仓库的 `config/`、`examples/` 和 `sim/` 不在两个安装包里。
 
+目录参数 `--home`、`--state-root` 和 `--config-root` 可以放在子命令前或后。后出现的值优先，便于把通用节点目录写在前面、把单次调试覆盖写在命令后面。
+
+```bash
+python -m ota.cli --home line-a web --port 8080
+python -m ota.cli web --home line-a --writable --port 8080
+python -m ota.cli --config-root ./config --state-root ./state plan
+```
+
+Web 的 `/api/health` 会回报实际使用的配置根目录、状态根目录对应节点、审计链状态和段数。启动多个节点时必须使用不同端口，并为每个节点指定独立的 `--home` 或 `--state-root`，否则页面可能连接到另一个已占用端口的服务。
+
 ```python
 from ota import make_framework
 

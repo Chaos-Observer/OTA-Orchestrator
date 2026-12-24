@@ -776,19 +776,27 @@ def cmd_script_check(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ota", description="OTA 管理框架命令行")
-    # 目录参数做成全局：原先只有 web 子命令有 --state-root，其他命令写死
-    # .ota-state / config，多环境运维无法切换（审查发现）。
+    # Directory options are accepted both before and after the subcommand.
+    # Subparser defaults are suppressed so a value supplied before the command
+    # is not silently replaced by a subparser default.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--home", help="节点工作空间，使用其 config 和 state")
-    common.add_argument("--state-root", default=STATE_ROOT,
-                        help="运行状态目录（SQLite + 审计 WAL）")
+    common.add_argument("--home", default=argparse.SUPPRESS,
+                        help="Node workspace, using its config and state")
+    common.add_argument("--state-root", default=argparse.SUPPRESS,
+                        help="Runtime state directory (SQLite and audit WAL)")
     common.add_argument(
-        "--config-root", default=CONFIG_ROOT,
-        help="配置文件根目录。仅对读取配置文件的命令生效"
-             "（init / plan / reload / serve / web / bundle / script-check / "
-             "script-selftest）；其余命令操作 SQLite 里的运行状态，不读配置目录，"
-             "该参数会被忽略")
+        "--config-root", default=argparse.SUPPRESS,
+        help="Configuration root used by commands that read configuration files")
+    p = argparse.ArgumentParser(prog="ota", description="OTA orchestration tool")
+    # Keep the root actions separate from ``common``.  argparse copies parser
+    # defaults to subparsers when a parent parser is used, which would otherwise
+    # overwrite a value supplied before the subcommand.
+    p.add_argument("--home", default=None,
+                   help="Node workspace, using its config and state")
+    p.add_argument("--state-root", default=STATE_ROOT,
+                   help="Runtime state directory (SQLite and audit WAL)")
+    p.add_argument("--config-root", default=CONFIG_ROOT,
+                   help="Configuration root used by commands that read configuration files")
     sub = p.add_subparsers(dest="command")
 
     def add(name: str, **kw):

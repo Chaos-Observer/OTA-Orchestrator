@@ -211,8 +211,9 @@ def s7():
         tt = load_type_template(os.path.join(tdir, fn))
         errs = validate_type_template(tt, rules)
         results.append((tt.type_id, errs))
-    check(len(results) == 4 and all(not e for _, e in results),
-          "四类类型模板全部通过元规则校验", [(n, len(e)) for n, e in results])
+    expected = {"mcu_firmware", "linux_package", "device_driver", "kernel", "network_bundle"}
+    check({n for n, _ in results} == expected and all(not e for _, e in results),
+          "五类类型模板全部通过元规则校验", [(n, len(e)) for n, e in results])
     kernel = dict(results).get("kernel")
     check(kernel is not None, "内核类型模板存在", [n for n, _ in results])
 
