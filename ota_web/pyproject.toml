@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ota-manage-web"
 version = "2.15.1"
+license = "MIT"
 description = "OTA 编排器的可选管理控制台和 HTTP API"
 requires-python = ">=3.9"
 dependencies = ["ota-manage-framework>=2.15.1,<2.16"]

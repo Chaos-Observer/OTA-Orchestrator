@@ -8,7 +8,7 @@ version = "2.15.1"
 description = "面向一般复杂系统设备的 OTA 升级管理与编排框架"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = ["PyYAML>=6.0"]
 
 [project.optional-dependencies]

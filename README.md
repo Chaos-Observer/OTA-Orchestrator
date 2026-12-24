@@ -84,7 +84,7 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v   # 212 项单元测试
+python -m unittest discover -s tests -v   # 220 项单元测试
 
 # —— 设计与语义 ——
 python verify/release_review.py     # 回退、灰度、恢复、现场查询和模拟隔离
@@ -116,7 +116,7 @@ python verify/cli_smoke_e2e.py      # 41 项：27 个子命令冒烟（清单自
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **789 项断言 + 212 项单元测试**，全部以实测状态/审计事件为证据。
+合计 **789 项断言 + 220 项单元测试**，全部以实测状态/审计事件为证据。
 上方每行注释即为该项数，逐行相加可得 789，便于复核。
 
 除以上无头脚本外，还有一个**需要真浏览器**的可选检查（不计入 789 项）：
@@ -154,7 +154,7 @@ python verify/_demo_web.py            # 2 实例 / 2 版本档 / 4 切换单 / 4
 数据落 `.demo-state/`，全部用生产 API 播种；`--reset` 重播，`--port` 换端口。
 
 > 远端 CI（GitHub Actions）已于 v2.12.4 关闭：项目是单机部署，验收门槛是这台机器上
-> 991 项断言（789 项流程/接口 + 202 项单元）。CI 后期失败多来自运行环境本身（`ubuntu-latest` 漂移、装不出 3.9），
+> 1009 项断言（789 项流程/接口 + 220 项单元）。CI 后期失败多来自运行环境本身（`ubuntu-latest` 漂移、装不出 3.9），
 > 排查成本不落在代码上。**这不是降低标准** —— 提交前仍须跑完单元测试与 20 个验证脚本，
 > 覆盖比原来的三版本矩阵更全。详见设计说明第 38 章。
 
