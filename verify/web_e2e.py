@@ -139,7 +139,7 @@ def start(port, writable=False, token="", name="main", config_root=""):
     # 服务输出不要丢进 DEVNULL：起不来时那几行 stderr 就是唯一线索。
     # 早先全量跑出现过"服务启动失败"但拿不到任何现场（stdout/stderr 都被丢弃），
     # 只能靠重跑碰运气 —— 这类失败必须留下证据。
-    # 起之前先确认端口真的空着。只等 /api/health 有响应是不够的 —— 端口若被
+    # 起之前先确认端口真的空着。只等 /api/ota/health 有响应是不够的 —— 端口若被
     # 别的进程（上一个脚本残留的服务、开发机上手工起的 web）占着，那个服务会
     # 应答 health，于是这里误判"启动成功"，后面整组断言跑在别人的数据上。
     # 全量序列里偶发的"单跑绿、连跑红"，这是最可能的成因。
@@ -156,7 +156,7 @@ def start(port, writable=False, token="", name="main", config_root=""):
     # 全量序列里两次偶发"启动失败"、单跑却全绿，就是这个裕量太小。
     for _ in range(150):
         try:
-            req("/api/health", port=port)
+            req("/api/ota/health", port=port)
             return p
         except Exception:
             if p.poll() is not None:      # 进程已经退出，再等也没意义
@@ -210,13 +210,13 @@ def stop(p):
 
 def s1():
     banner("S1", "静态资源与只读接口")
-    code, health, _ = req("/api/health")
+    code, health, _ = req("/api/ota/health")
     check(code == 200 and health["data"]["status"] == "ok", "health 返回 200", health["data"])
-    code, ov, _ = req("/api/overview")
+    code, ov, _ = req("/api/ota/overview")
     check(code == 200 and ov["data"]["chain_valid"], "审计链校验通过", ov["data"]["chain_valid"])
-    code, insts, _ = req("/api/instances")
+    code, insts, _ = req("/api/ota/instances")
     check(code == 200 and len(insts["data"]) >= 1, "实例列表非空", len(insts["data"]))
-    code, arcs, _ = req("/api/archives")
+    code, arcs, _ = req("/api/ota/archives")
     check(code == 200 and len(arcs["data"]) >= 2, "版本档列表非空", len(arcs["data"]))
     import urllib.request as _ur
     _r = _ur.Request("http://127.0.0.1:%d/" % PORT, method="HEAD")
@@ -236,20 +236,20 @@ def s2():
     os.makedirs(d, exist_ok=True)
     p = start(PORT + 1, token="secret", name="auth")
     try:
-        code, body, _ = req("/api/health", port=PORT + 1)
+        code, body, _ = req("/api/ota/health", port=PORT + 1)
         check(code == 401 and not body["ok"], "无 token 被拒", body)
-        code, body, _ = req("/api/health", token="bad", port=PORT + 1)
+        code, body, _ = req("/api/ota/health", token="bad", port=PORT + 1)
         check(code == 401, "错误 token 被拒", body)
-        code, body, _ = req("/api/health", token="secret", port=PORT + 1)
+        code, body, _ = req("/api/ota/health", token="secret", port=PORT + 1)
         check(code == 200 and body["data"]["status"] == "ok", "正确 token 通过", body["data"])
-        code, body, _ = req("/api/runs", "POST", {}, token="secret", port=PORT + 1)
+        code, body, _ = req("/api/ota/runs", "POST", {}, token="secret", port=PORT + 1)
         check(code == 403 and "只读" in body["error"], "只读模式拒绝建单", body["error"])
-        code, body, _ = req("/api/config/file", "POST",
+        code, body, _ = req("/api/ota/config/file", "POST",
                             {"kind": "type", "name": "mcu_firmware", "content": "x: 1"},
                             token="secret", port=PORT + 1)
         check(code == 403 and "只读" in body["error"],
               "只读模式拒绝写配置文件", body.get("error", "")[:40])
-        code, body, _ = req("/api/scripts/file", "POST",
+        code, body, _ = req("/api/ota/scripts/file", "POST",
                             {"set_id": "example-mcu", "version": "1.0.0",
                              "filename": "precheck", "content": "x"},
                             token="secret", port=PORT + 1)
@@ -260,24 +260,24 @@ def s2():
 
 def s3():
     banner("S3", "写操作：建单 → 执行 → WAIT_CONFIRM → 回退")
-    code, body, _ = req("/api/runs", "POST", {
+    code, body, _ = req("/api/ota/runs", "POST", {
         "instance_id": "inst-robot-mcu-v2", "target_version": "2.0.0",
         "operator": "e2e"})
     check(code == 200 and body["ok"], "建单成功", body.get("data", {}).get("run_id", body))
     rid = body["data"]["run_id"]
-    code, body, _ = req("/api/runs/" + rid)
+    code, body, _ = req("/api/ota/runs/" + rid)
     check(len(body["data"]["tasks"]) == 3, "生成 3 个设备任务", len(body["data"]["tasks"]))
-    code, body, _ = req("/api/runs/" + rid + "/execute", "POST", {})
+    code, body, _ = req("/api/ota/runs/" + rid + "/execute", "POST", {})
     check(code == 200 and body["ok"] and len(body["data"]) == 3,
           "执行接口返回 3 条结果", "ok=%s" % body["ok"])
     check(all(x["error_code"] == "SCRIPT_NOT_FOUND" for x in body["data"]),
           "脚本缺失转失败帧而非 500", body["data"][0]["error_code"])
-    code, body, _ = req("/api/runs/" + rid)
+    code, body, _ = req("/api/ota/runs/" + rid)
     r = body["data"]
     check(r["status"] == "DEGRADED" and all(
         t["state"] == "WAIT_CONFIRM" for t in r["tasks"]),
         "整单 DEGRADED，任务待确认", r["status"])
-    code, body, _ = req("/api/runs/" + rid + "/rollback", "POST", {"operator": "e2e"})
+    code, body, _ = req("/api/ota/runs/" + rid + "/rollback", "POST", {"operator": "e2e"})
     check(code == 200 and body["data"]["kind"] == "rollback",
           "人工确认回退生成 rollback 单", body["data"]["run_id"])
 
@@ -285,18 +285,18 @@ def s3():
 def s4():
     banner("S4", "中止与审计链")
     # 关闭回退单，腾出实例锁
-    code, runs, _ = req("/api/runs")
+    code, runs, _ = req("/api/ota/runs")
     for r in runs["data"]:
         if not r["closed"]:
-            req("/api/runs/" + r["run_id"] + "/abort", "POST", {})
-    code, body, _ = req("/api/runs", "POST", {
+            req("/api/ota/runs/" + r["run_id"] + "/abort", "POST", {})
+    code, body, _ = req("/api/ota/runs", "POST", {
         "instance_id": "inst-robot-mcu-v2", "target_version": "2.0.0",
         "operator": "e2e-abort"})
     rid = body["data"]["run_id"]
-    code, body, _ = req("/api/runs/" + rid + "/abort", "POST", {})
+    code, body, _ = req("/api/ota/runs/" + rid + "/abort", "POST", {})
     check(code == 200 and body["data"]["status"] == "ABORTED" and body["data"]["closed"],
           "中止后关闭切换单", body["data"]["status"])
-    code, body, _ = req("/api/audit?last=10")
+    code, body, _ = req("/api/ota/audit?last=10")
     check(code == 200 and body["data"]["chain_valid"] and body["data"]["total"] > 0,
           "审计链有效", body["data"]["total"])
 
@@ -314,58 +314,58 @@ def s5():
 
 def s6():
     banner("S6", "配置管理：规则/类型/实例/文件/校验")
-    code, body, _ = req("/api/config/rules")
+    code, body, _ = req("/api/ota/config/rules")
     check(code == 200 and body["data"]["rule_version"] == "1.0.0",
           "元规则模板可读", body["data"]["rule_version"])
-    code, body, _ = req("/api/config/types")
+    code, body, _ = req("/api/ota/config/types")
     check(code == 200 and len(body["data"]) >= 4,
           "类型模板列表", [t["type_id"] for t in body["data"]])
-    code, body, _ = req("/api/config/instances")
+    code, body, _ = req("/api/ota/config/instances")
     check(code == 200 and len(body["data"]) >= 1, "实例配置列表", len(body["data"]))
-    code, body, _ = req("/api/config/files")
+    code, body, _ = req("/api/ota/config/files")
     check(code == 200 and len(body["data"]) >= 7 and all(f["exists"] for f in body["data"]),
           "配置文件清单完整", len(body["data"]))
-    code, body, _ = req("/api/config/plan")
+    code, body, _ = req("/api/ota/config/plan")
     check(code == 200 and body["data"]["ok"] and len(body["data"]["items"]) >= 7,
           "全量配置校验通过", len(body["data"]["items"]))
-    code, body, _ = req("/api/config/reload", "POST", {"operator": "e2e"})
+    code, body, _ = req("/api/ota/config/reload", "POST", {"operator": "e2e"})
     check(code == 200 and len(body["data"]["loaded"]) >= 1,
           "配置重载成功", body["data"]["loaded"])
 
 
 def s7():
     banner("S7", "运行监控与能力发现")
-    code, body, _ = req("/api/operations")
+    code, body, _ = req("/api/ota/operations")
     check(code == 200 and "locks" in body["data"] and "child_views" in body["data"],
           "运行视图可读", list(body["data"].keys()))
-    code, body, _ = req("/api/capabilities")
+    code, body, _ = req("/api/ota/capabilities")
     c = body["data"]
     check(code == 200 and len(c["error_codes"]) >= 15 and
           c["audit_chain"] and c["transport"] == "InProcessTransport",
           "能力发现：错误码/传输/审计链", "codes=%d transport=%s" %
           (len(c["error_codes"]), c["transport"]))
-    code, body, _ = req("/api/versions/resolve?version_set=vs-robot-mcu&policy=latest")
+    code, body, _ = req("/api/ota/versions/resolve?version_set=vs-robot-mcu&policy=latest")
     check(code == 200 and body["data"] and body["data"]["version"] == "2.0.0",
           "版本解析接口", body["data"]["version"] if body["data"] else None)
-    code, body, _ = req("/api/audit/batch?since=0")
+    code, body, _ = req("/api/ota/audit/batch?since=0")
     check(code == 200 and body["data"]["count"] > 0 and body["data"]["batch_hash"],
           "审计批次导出", body["data"]["count"])
 
 
 def s8():
     banner("S8", "版本运维与审计导入")
-    code, body, _ = req("/api/versions/gc", "POST", {
+    code, body, _ = req("/api/ota/versions/gc", "POST", {
         "version_set": "vs-robot-mcu", "retain": 5, "protect": []})
     check(code == 200 and body["data"]["removed"] == [],
           "GC 在保留期内不删除", body["data"]["removed"])
-    batch = req("/api/audit/batch?since=0")[1]["data"]
-    code, first, _ = req("/api/audit/import", "POST", {"batch": batch})
-    code, body, _ = req("/api/audit/import", "POST", {"batch": batch})
+    batch = req("/api/ota/audit/batch?since=0")[1]["data"]
+    code, first, _ = req("/api/ota/audit/import", "POST", {"batch": batch})
+    code, body, _ = req("/api/ota/audit/import", "POST", {"batch": batch})
     check(first["data"]["accepted"] and code == 200 and
           not body["data"]["accepted"] and "重复" in body["data"]["message"],
           "重复审计批次被幂等丢弃", "first=%s second=%s" %
           (first["data"]["accepted"], body["data"]["message"]))
-    code, body, _ = req("/api/audit/import", "POST", {
+    code, body, _ = req("/api/ota/audit/import", "POST", {
         "batch": {"events": [], "batch_hash": "x"}})
     check(code == 200 and not body["data"]["accepted"], "空审计批次被拒",
           body["data"]["message"])
@@ -396,12 +396,12 @@ def s10():
                 '"type_id":"mcu_firmware","manifest_hash":"evil"}')
     for path, label in ((evil, "绝对路径"), ("../evil.json", "上级目录穿越"),
                         ("sub/file.json", "子目录")):
-        code, body, _ = req("/api/versions/publish", "POST", {"path": path})
+        code, body, _ = req("/api/ota/versions/publish", "POST", {"path": path})
         check(code == 400 and not body["ok"], "拒绝" + label, body["error"])
-    code, body, _ = req("/api/versions/publish", "POST", {"path": ""})
+    code, body, _ = req("/api/ota/versions/publish", "POST", {"path": ""})
     check(code == 400, "拒绝空路径", body["error"])
     # 合法文件名应能正确发布
-    code, body, _ = req("/api/versions/publish", "POST",
+    code, body, _ = req("/api/ota/versions/publish", "POST",
                         {"path": "mcu-2.0.0.json"})
     check(code == 200 and body["data"]["version"] == "2.0.0",
           "合法文件名可发布", body.get("data", {}).get("version", body))
@@ -409,14 +409,14 @@ def s10():
 
 def s11():
     banner("S11", "实例配置管理与模拟控制台")
-    code, body, _ = req("/api/simulation/catalog")
+    code, body, _ = req("/api/ota/simulation/catalog")
     check(code == 200 and len(body["data"]) >= 16,
           "模拟场景目录可读", len(body["data"]))
-    code, body, _ = req("/api/simulation/run", "POST",
+    code, body, _ = req("/api/ota/simulation/run", "POST",
                         {"scenario": "extended.approval"})
     check(code == 200 and body["data"]["scenario"] == "extended.approval",
           "Web 触发模拟场景", body["data"]["elapsed_sec"])
-    code, body, _ = req("/api/simulation/run", "POST", {"scenario": "nonexistent"})
+    code, body, _ = req("/api/ota/simulation/run", "POST", {"scenario": "nonexistent"})
     check(code == 404, "未知场景被拒", code)
     # 实例创建：需要 writable 服务（测试服务是 writable）
     iid = "inst-e2e-new"
@@ -427,13 +427,13 @@ def s11():
         "member_snapshot": ["DEV-E2E"],
         "strategy": {"timeout_sec": 60, "retry_count": 1, "concurrency": 0},
     }
-    code, body, _ = req("/api/config/instances", "POST", payload)
+    code, body, _ = req("/api/ota/config/instances", "POST", payload)
     check(code == 200 and body["data"]["instance_id"] == iid,
           "创建实例配置", body.get("data", {}).get("instance_id", body))
-    code, body, _ = req("/api/config/instances")
+    code, body, _ = req("/api/ota/config/instances")
     check(any(i["instance_id"] == iid for i in body["data"]),
           "新实例出现在列表中", len(body["data"]))
-    code, body, _ = req("/api/config/instances/" + iid + "/delete", "POST",
+    code, body, _ = req("/api/ota/config/instances/" + iid + "/delete", "POST",
                         {"instance_id": iid})
     check(code == 200 and body.get("data", {}).get("deleted") == iid,
           "删除实例配置", body)
@@ -456,7 +456,7 @@ def headers_of(path):
 
 def s13():
     banner("S13", "控制台增强：元信息 / 审计分页 / 时间线 / 安全头")
-    code, body, _ = req("/api/meta")
+    code, body, _ = req("/api/ota/meta")
     m = body.get("data", {})
     check(code == 200 and m.get("status") == "ok" and m.get("writable") is True
           and bool(m.get("node")), "meta 接口", m.get("version") + "/" + str(m.get("node")))
@@ -470,26 +470,26 @@ def s13():
     check(hd.get("x-frame-options") == "DENY" and hd.get("referrer-policy") == "no-referrer",
           "防嵌套与 Referrer 策略", hd.get("x-frame-options"))
 
-    code, body, _ = req("/api/audit?offset=0&limit=2")
+    code, body, _ = req("/api/ota/audit?offset=0&limit=2")
     d = body.get("data", {})
     check(code == 200 and len(d.get("events", [])) == 2 and d.get("limit") == 2
           and d.get("total", 0) >= 2, "审计分页", "%s/%s" % (d.get("offset"), d.get("total")))
     first_id = d["events"][0]["event_id"]
-    code, body2, _ = req("/api/audit?offset=1&limit=2")
+    code, body2, _ = req("/api/ota/audit?offset=1&limit=2")
     check(body2["data"]["events"][0]["event_id"] != first_id, "审计翻页位移", first_id)
-    code, body3, _ = req("/api/audit?last=3")
+    code, body3, _ = req("/api/ota/audit?last=3")
     check(len(body3["data"]["events"]) == 3 and "offset" not in body3["data"],
           "审计 last 兼容", len(body3["data"]["events"]))
-    code, body4, _ = req("/api/audit?type=instance_created")
+    code, body4, _ = req("/api/ota/audit?type=instance_created")
     evs = body4["data"]["events"]
     check(bool(evs) and all(e["event_type"] == "instance_created" for e in evs),
           "审计按类型过滤", len(evs))
-    code, body5, _ = req("/api/audit?q=robot-mcu")
+    code, body5, _ = req("/api/ota/audit?q=robot-mcu")
     check(body5["data"]["total"] >= 1, "审计关键字过滤", body5["data"]["total"])
 
-    runs = req("/api/runs")[1]["data"]
+    runs = req("/api/ota/runs")[1]["data"]
     rid = runs[0]["run_id"]
-    code, body6, _ = req("/api/runs/%s/timeline" % rid)
+    code, body6, _ = req("/api/ota/runs/%s/timeline" % rid)
     t = body6.get("data", {})
     related = all(
         e["payload"].get("run_id") == rid
@@ -498,13 +498,13 @@ def s13():
     check(code == 200 and t.get("count", 0) >= 5 and related,
           "切换单时间线（含任务事件）", t.get("count"))
 
-    code, body7, _ = req("/api/config/manifests")
+    code, body7, _ = req("/api/ota/config/manifests")
     ms = body7.get("data", [])
     check(code == 200 and len(ms) == 2 and all(x["name"].endswith(".json") for x in ms),
           "manifest 列表", len(ms))
 
-    ok1 = req("/api/simulation/run", "POST", {"scenario": "extended.approval"})
-    ok2 = req("/api/simulation/run", "POST", {"scenario": "extended.approval"})
+    ok1 = req("/api/ota/simulation/run", "POST", {"scenario": "extended.approval"})
+    ok2 = req("/api/ota/simulation/run", "POST", {"scenario": "extended.approval"})
     check(ok1[0] == 200 and ok1[1].get("ok") and ok2[0] == 200 and ok2[1].get("ok"),
           "模拟可重复运行（沙箱隔离）",
           "%.3fs / %.3fs" % (ok1[1]["data"]["elapsed_sec"], ok2[1]["data"]["elapsed_sec"]))
@@ -516,12 +516,12 @@ def s13():
         "script_set_id": "scripts-mcu-v2", "script_version": "1.0.0",
         "strategy": {"timeout_sec": 60, "retry_count": 1, "concurrency": 0},
     }
-    code, body8, _ = req("/api/config/instances", "POST", payload)
+    code, body8, _ = req("/api/ota/config/instances", "POST", payload)
     check(code == 200, "新建实例配置", body8.get("data", {}).get("instance_id"))
-    code, body9, _ = req("/api/instances")
+    code, body9, _ = req("/api/ota/instances")
     check(any(i["instance_id"] == iid for i in body9["data"]),
           "新实例进入运行库（无需手动 reload）", len(body9["data"]))
-    req("/api/config/instances/" + iid + "/delete", "POST", {"instance_id": iid})
+    req("/api/ota/config/instances/" + iid + "/delete", "POST", {"instance_id": iid})
 
     html = req("/")[1].decode("utf-8")
     js = req("/app.js")[1].decode("utf-8")
@@ -549,27 +549,27 @@ def s14():
     p = start(port, writable=True, name="cfgstate", config_root=cfg)
     try:
         # ---- 读 ----
-        code, body, _ = req("/api/config/list", port=port)
+        code, body, _ = req("/api/ota/config/list", port=port)
         items = body.get("data") or []
         kinds = {i["kind"] for i in items}
         check(code == 200 and kinds == {"rules", "type", "instance", "manifest"},
               "config/list 覆盖四类配置", sorted(kinds))
         check(all("content" not in i for i in items), "列表不携带文件内容", len(items))
 
-        code, body, _ = req("/api/config/file?kind=rules&name=rules", port=port)
+        code, body, _ = req("/api/ota/config/file?kind=rules&name=rules", port=port)
         check(code == 200 and "rule_version" in body["data"]["content"],
               "读取元规则全文", body["data"]["hash"] if code == 200 else body)
 
-        code, body, _ = req("/api/config/file?kind=instance&name=robot-mcu-v2", port=port)
+        code, body, _ = req("/api/ota/config/file?kind=instance&name=robot-mcu-v2", port=port)
         orig = body["data"]["content"] if code == 200 else ""
         check(code == 200 and "instance_id" in orig, "读取实例配置全文", len(orig))
 
-        code, body, _ = req("/api/config/file?kind=instance&name=../../etc/passwd", port=port)
+        code, body, _ = req("/api/ota/config/file?kind=instance&name=../../etc/passwd", port=port)
         check(code == 400, "路径穿越被拒（读）", body.get("error", "")[:40])
-        code, body, _ = req("/api/config/file?kind=bogus&name=x", port=port)
+        code, body, _ = req("/api/ota/config/file?kind=bogus&name=x", port=port)
         check(code == 400, "未知配置类型被拒", body.get("error", "")[:40])
 
-        code, body, _ = req("/api/scripts", port=port)
+        code, body, _ = req("/api/ota/scripts", port=port)
         sc = body.get("data") or {}
         sets = sc.get("sets") or []
         first = sets[0] if sets else {}
@@ -580,16 +580,16 @@ def s14():
         check([e["name"] for e in first.get("extra") or []] == ["_mock.py"],
               "辅助模块出现在列表里", first.get("extra"))
 
-        code, body, _ = req("/api/scripts/file?set=example-mcu&version=1.0.0"
+        code, body, _ = req("/api/ota/scripts/file?set=example-mcu&version=1.0.0"
                             "&filename=_mock.py", port=port)
         check(code == 200 and body["data"]["size"] > 0,
               "辅助模块可读取（v2.11 修复）", body.get("data", {}).get("size"))
-        code, body, _ = req("/api/scripts/file?set=example-mcu&version=1.0.0"
+        code, body, _ = req("/api/ota/scripts/file?set=example-mcu&version=1.0.0"
                             "&filename=../../x", port=port)
         check(code in (400, 403), "脚本文件名越界被拒", code)
 
         # ---- 写配置 ----
-        code, body, _ = req("/api/config/file", "POST",
+        code, body, _ = req("/api/ota/config/file", "POST",
                             {"kind": "instance", "name": "robot-mcu-v2",
                              "content": orig, "operator": "e2e"}, port=port)
         res = body.get("data") or {}
@@ -601,18 +601,18 @@ def s14():
               "文件名与 instance_id 不一致只提示（v2.11 修复）",
               (res.get("warnings") or [""])[0][:52])
 
-        code, body, _ = req("/api/config/file", "POST",
+        code, body, _ = req("/api/ota/config/file", "POST",
                             {"kind": "instance", "name": "robot-mcu-v2",
                              "content": "::: 缩进写错了 :::"}, port=port)
         err = body.get("error", "")
         check(code == 400 and "行" in err,
               "YAML 语法错误返回可读行号（v2.11 修复）", err[:60])
 
-        code, body, _ = req("/api/config/file", "POST",
+        code, body, _ = req("/api/ota/config/file", "POST",
                             {"kind": "instance", "name": "nope", "content": orig}, port=port)
         check(code == 404, "未存在且未允许创建 -> 404", body.get("error", "")[:40])
 
-        code, body, _ = req("/api/config/file/delete", "POST",
+        code, body, _ = req("/api/ota/config/file/delete", "POST",
                             {"kind": "rules", "name": "rules"}, port=port)
         check(code == 400, "元规则模板禁止删除", body.get("error", "")[:40])
 
@@ -621,12 +621,12 @@ def s14():
         check(not leftovers, "校验不在配置目录留临时文件（v2.11 修复）", leftovers)
 
         # ---- 写脚本 ----
-        code, body, _ = req("/api/scripts/create", "POST",
+        code, body, _ = req("/api/ota/scripts/create", "POST",
                             {"set_id": "newset", "version": "1.0.0"}, port=port)
         check(code == 200 and len(body["data"]["missing"]) == 7,
               "新建脚本集不预建空入口", body.get("error", "")[:40])
 
-        code, body, _ = req("/api/scripts/file", "POST",
+        code, body, _ = req("/api/ota/scripts/file", "POST",
                             {"set_id": "newset", "version": "1.0.0",
                              "filename": "apply_update",
                              "content": "#!/usr/bin/env python3\ndef f(:\n",
@@ -634,7 +634,7 @@ def s14():
         check(code == 400 and "语法" in body.get("error", ""),
               "Python 语法错误当场拒绝", body.get("error", "")[:52])
 
-        code, body, _ = req("/api/scripts/file", "POST",
+        code, body, _ = req("/api/ota/scripts/file", "POST",
                             {"set_id": "newset", "version": "1.0.0",
                              "filename": "precheck",
                              "content": "#!/usr/bin/env python3\nprint(1)\n",
@@ -652,7 +652,7 @@ def s14():
             z.writestr("pkg/_helper.py", "X = 1\n")
             z.writestr("pkg/README.txt", "无关文件")
             z.writestr("../../../evil.py", "X = 1\n")
-        code, body, _ = req("/api/scripts/upload", "POST",
+        code, body, _ = req("/api/ota/scripts/upload", "POST",
                             {"set_id": "zset", "version": "2.0.0",
                              "zip": base64.b64encode(buf.getvalue()).decode()}, port=port)
         res = body.get("data") or {}
@@ -665,7 +665,7 @@ def s14():
         check(not os.path.exists(os.path.join(cfg, "evil.py"))
               and not os.path.exists(os.path.join(WORK, "evil.py")),
               "zip-slip 未落盘到脚本集之外", "")
-        code, body, _ = req("/api/scripts/upload", "POST",
+        code, body, _ = req("/api/ota/scripts/upload", "POST",
                             {"set_id": "zset", "version": "2.0.0",
                              "zip": base64.b64encode(buf.getvalue()).decode()}, port=port)
         check(code == 409, "重复导入需显式覆盖", body.get("error", "")[:40])
@@ -675,7 +675,7 @@ def s14():
         with _io2.open(os.path.join(ROOT, "config", "manifests", "mcu-2.0.0.json"),
                        encoding="utf-8") as f:
             mf = f.read()
-        code, body, _ = req("/api/versions/upload", "POST",
+        code, body, _ = req("/api/ota/versions/upload", "POST",
                             {"filename": "mcu_firmware-2.1.0.json",
                              "content": mf.replace('"2.0.0"', '"2.1.0"'),
                              "publish": True, "operator": "e2e"}, port=port)
@@ -685,19 +685,19 @@ def s14():
         check(os.path.isfile(os.path.join(cfg, "manifests", "mcu_firmware-2.1.0.json")),
               "manifest 落盘到配置目录", "")
 
-        code, body, _ = req("/api/archives", port=port)
+        code, body, _ = req("/api/ota/archives", port=port)
         vers = {a["version"] for a in body["data"]}
         check("2.1.0" in vers, "发布后进入版本库", sorted(vers))
 
-        code, body, _ = req("/api/versions/upload", "POST",
+        code, body, _ = req("/api/ota/versions/upload", "POST",
                             {"filename": "bad.json", "content": "{\"oops\": 1}"}, port=port)
         check(code == 400, "非法 manifest 拦截", body.get("error", "")[:52])
-        code, body, _ = req("/api/versions/upload", "POST",
+        code, body, _ = req("/api/ota/versions/upload", "POST",
                             {"filename": "../x.json", "content": mf}, port=port)
         check(code == 400, "版本档文件名越界被拒", body.get("error", "")[:40])
 
         # ---- 审计 ----
-        code, body, _ = req("/api/audit?last=200", port=port)
+        code, body, _ = req("/api/ota/audit?last=200", port=port)
         data = body["data"]
         types = {e["event_type"] for e in data["events"]}
         need = {"config_file_saved", "script_set_created", "script_file_saved",
@@ -754,7 +754,7 @@ def s15():
         files = [q for _n, q in list_segments(wal)] + [wal]
         want_events = sum(count_lines(q) for q in files)
         # ---- 健康与列表：段数要露出来 ----
-        code, body, _ = req("/api/health", port=port)
+        code, body, _ = req("/api/ota/health", port=port)
         h = body["data"]
         check(code == 200 and h["audit_segments"] == len(segs) + 1,
               "health 报出段数（含活动段）", h.get("audit_segments"))
@@ -762,7 +762,7 @@ def s15():
               "health 报出总字节且未截断", h.get("audit_bytes"))
         check(h["audit_chain"] is True, "health 的链有效", h.get("audit_chain"))
 
-        code, body, _ = req("/api/audit?last=50", port=port)
+        code, body, _ = req("/api/ota/audit?last=50", port=port)
         a = body["data"]
         check(a["segments"] == len(segs) + 1 and a["segment"] == len(segs) + 1,
               "审计列表带分段信息", "segments=%s segment=%s"
@@ -773,7 +773,7 @@ def s15():
               "活动段事件可读", a["events"][-1]["event_id"] if a["events"] else "-")
 
         # ---- 跨段全链校验 ----
-        code, body, _ = req("/api/audit/verify", port=port)
+        code, body, _ = req("/api/ota/audit/verify", port=port)
         v = body["data"]
         check(code == 200 and v["ok"] is True, "跨段全链校验通过", v.get("reason"))
         check(v["events"] == want_events,
@@ -795,10 +795,10 @@ def s15():
               out.stdout.strip().splitlines()[-1:] or "")
 
         # ---- 导出批次默认跨段，且不重复（界面"导出批次"按钮走这条）----
-        code, body, _ = req("/api/audit/batch?since=0", port=port)
+        code, body, _ = req("/api/ota/audit/batch?since=0", port=port)
         b = body["data"]
         eids = [e["event_id"] for e in b["events"]]
-        va2 = req("/api/audit/verify", port=port)[1]["data"]
+        va2 = req("/api/ota/audit/verify", port=port)[1]["data"]
         check(b["count"] == va2["events"], "导出批次覆盖全部段，不是只有活动段",
               "%d vs %d" % (b["count"], va2["events"]))
         check(len(eids) == len(set(eids)), "导出批次无重复事件", len(eids))
@@ -814,13 +814,13 @@ def s15():
         lines[-1] = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode("utf-8")
         with open(victim, "wb") as f:
             f.write(b"\n".join(lines) + b"\n")
-        code, body, _ = req("/api/audit/verify", port=port)
+        code, body, _ = req("/api/ota/audit/verify", port=port)
         v = body["data"]
         check(code == 200 and v["ok"] is False,
               "封存段被改后全链校验失败", v.get("reason", "")[:40])
         check(v["file"] == os.path.basename(victim),
               "定位到具体段文件", v.get("file"))
-        code, body, _ = req("/api/audit?last=5", port=port)
+        code, body, _ = req("/api/ota/audit?last=5", port=port)
         check(body["data"]["chain_valid"] is True,
               "视图级链仍报有效（说明范围只到活动段，不是全链）",
               body["data"].get("total"))
@@ -829,7 +829,7 @@ def s15():
 
         # ---- 段落被删：编号缺口必须暴露 ----
         os.remove(victim)
-        code, body, _ = req("/api/audit/verify", port=port)
+        code, body, _ = req("/api/ota/audit/verify", port=port)
         v = body["data"]
         check(v["ok"] is False and "不连续" in v.get("reason", ""),
               "删掉一段后报编号不连续", v.get("reason", "")[:44])
@@ -837,7 +837,7 @@ def s15():
         # ---- 只读实例也能做全链校验（GET，不需 writable）----
         p2 = start(port + 1, name="rotstate", writable=False)
         try:
-            code, body, _ = req("/api/audit/verify", port=port + 1)
+            code, body, _ = req("/api/ota/audit/verify", port=port + 1)
             check(code == 200 and body["data"]["ok"] is False,
                   "只读模式可发起全链校验", code)
         finally:
@@ -862,22 +862,22 @@ def s16():
     p = start(port, writable=True, name="paritystate", config_root=cfg)
     try:
         # ---- 1. 脚本契约校验 ----
-        code, body, _ = req("/api/scripts/check?set=example-mcu&version=1.0.0", port=port)
+        code, body, _ = req("/api/ota/scripts/check?set=example-mcu&version=1.0.0", port=port)
         r = body.get("data") or {}
         check(code == 200 and r.get("ok") is True, "合规脚本集校验通过", r.get("errors"))
         check(r.get("rules_applied") is True,
               "Web 校验带上了元规则模板（与 CLI 同强度）", r.get("rules_applied"))
 
-        code, body, _ = req("/api/scripts/check?set=half-done&version=0.9.0", port=port)
+        code, body, _ = req("/api/ota/scripts/check?set=half-done&version=0.9.0", port=port)
         r = body.get("data") or {}
         errs = r.get("errors") or []
         check(code == 200 and r.get("ok") is False
               and any("缺少脚本入口" in e for e in errs),
               "半成品脚本集报缺入口", (errs or [""])[0][:44])
 
-        code, body, _ = req("/api/scripts/check?set=nope&version=1.0.0", port=port)
+        code, body, _ = req("/api/ota/scripts/check?set=nope&version=1.0.0", port=port)
         check(code == 404, "不存在的脚本集 -> 404", body.get("error", "")[:40])
-        code, body, _ = req("/api/scripts/check?set=../..&version=1.0.0", port=port)
+        code, body, _ = req("/api/ota/scripts/check?set=../..&version=1.0.0", port=port)
         check(code == 400, "路径穿越被拒", body.get("error", "")[:40])
 
         # Web 与 CLI 结论必须一致：两边各有一套入口，结论不同就是有人在看假报告
@@ -888,7 +888,7 @@ def s16():
               "CLI 对同一目录给出相同结论", out.stdout.strip().splitlines()[:1])
 
         # ---- 2. 接入自检（会真执行脚本，因此要求 writable）----
-        code, body, _ = req("/api/scripts/selftest", "POST",
+        code, body, _ = req("/api/ota/scripts/selftest", "POST",
                             {"set_id": "example-mcu", "version": "1.0.0",
                              "timeout": 20, "operator": "e2e"}, port=port)
         r = body.get("data") or {}
@@ -897,20 +897,20 @@ def s16():
         check(len(r.get("entries") or {}) == 7, "自检覆盖 7 个入口",
               len(r.get("entries") or {}))
 
-        code, body, _ = req("/api/audit?last=50", port=port)
+        code, body, _ = req("/api/ota/audit?last=50", port=port)
         types = [e["event_type"] for e in body["data"]["events"]]
         check("script_selftest_run" in types, "自检动作留审计", types[-3:])
 
-        code, body, _ = req("/api/scripts/selftest", "POST",
+        code, body, _ = req("/api/ota/scripts/selftest", "POST",
                             {"set_id": "half-done", "version": "0.9.0"}, port=port)
         r = body.get("data") or {}
         check(code == 200 and r.get("ok") is False and r.get("entries") == {},
               "结构不合规时不起子进程", len(r.get("errors") or []))
 
         # ---- 3. 审计手工封存 ----
-        code, body, _ = req("/api/audit?last=5", port=port)
+        code, body, _ = req("/api/ota/audit?last=5", port=port)
         before = body["data"]
-        code, body, _ = req("/api/audit/rotate", "POST", {}, port=port)
+        code, body, _ = req("/api/ota/audit/rotate", "POST", {}, port=port)
         r = body.get("data") or {}
         check(code == 200 and r.get("rotated") is True, "手工封存成功", code)
         check(r.get("segments") == before["segments"] + 1
@@ -921,12 +921,12 @@ def s16():
               "封存后返回完整分段清单", len(r.get("files") or []))
 
         # 连点两次不该产生只含接链事件的垃圾段
-        code, body, _ = req("/api/audit/rotate", "POST", {}, port=port)
+        code, body, _ = req("/api/ota/audit/rotate", "POST", {}, port=port)
         err = body.get("error", "")
         check(code == 409 and "只有接链事件" in err,
               "立即再封存被拒且理由具体", err[:52])
 
-        code, body, _ = req("/api/audit/verify", port=port)
+        code, body, _ = req("/api/ota/audit/verify", port=port)
         v = body["data"]
         check(v["ok"] is True and v["segments"] == r.get("segments"),
               "手工封存后全链仍连续", "events=%s segs=%s" % (v.get("events"),
@@ -935,13 +935,13 @@ def s16():
         # 只读实例：读接口可用，写接口必须挡住
         p2 = start(port + 1, name="paritystate", writable=False, config_root=cfg)
         try:
-            code, body, _ = req("/api/scripts/check?set=example-mcu&version=1.0.0",
+            code, body, _ = req("/api/ota/scripts/check?set=example-mcu&version=1.0.0",
                                 port=port + 1)
             check(code == 200 and (body.get("data") or {}).get("ok") is True,
                   "只读模式仍可做脚本校验", code)
-            code, body, _ = req("/api/audit/rotate", "POST", {}, port=port + 1)
+            code, body, _ = req("/api/ota/audit/rotate", "POST", {}, port=port + 1)
             check(code == 403, "只读模式不能封存", body.get("error", "")[:40])
-            code, body, _ = req("/api/scripts/selftest", "POST",
+            code, body, _ = req("/api/ota/scripts/selftest", "POST",
                                 {"set_id": "example-mcu", "version": "1.0.0"},
                                 port=port + 1)
             check(code == 403, "只读模式不能执行自检", body.get("error", "")[:40])
@@ -976,70 +976,70 @@ def s17():
                              "default_rollout_mode": "all"}}
 
         # ---- 1. 建 ----
-        n0 = len([i for i in req("/api/instances", port=port)[1]["data"]])
-        code, body, _ = req("/api/config/instances", "POST", base, port=port)
+        n0 = len([i for i in req("/api/ota/instances", port=port)[1]["data"]])
+        code, body, _ = req("/api/ota/config/instances", "POST", base, port=port)
         check(code == 200, "建实例返回 200", body.get("error", "")[:40])
-        n1 = len(req("/api/instances", port=port)[1]["data"])
+        n1 = len(req("/api/ota/instances", port=port)[1]["data"])
         check(n1 == n0 + 1, "建后实例数 +1", "%d -> %d" % (n0, n1))
         check(os.path.isfile(os.path.join(cfg, "instances", "inst-crud.yaml")),
               "配置文件真的落盘", "instances/inst-crud.yaml")
 
         # ---- 2. 改 ----
         upd = dict(base, strategy=dict(base["strategy"], timeout_sec=77))
-        code, body, _ = req("/api/config/instances", "POST", upd, port=port)
-        one = req("/api/instances/inst-crud", port=port)[1].get("data") or {}
+        code, body, _ = req("/api/ota/config/instances", "POST", upd, port=port)
+        one = req("/api/ota/instances/inst-crud", port=port)[1].get("data") or {}
         check(code == 200 and (one.get("strategy") or {}).get("timeout_sec") == 77,
               "改实例立即生效", (one.get("strategy") or {}).get("timeout_sec"))
 
         # ---- 3. 删（v2.12.5 之前这里 404，功能从上线起就是坏的）----
-        code, body, _ = req("/api/config/instances/delete", "POST",
+        code, body, _ = req("/api/ota/config/instances/delete", "POST",
                             {"instance_id": "inst-crud", "operator": "e2e"}, port=port)
         check(code == 200, "删实例返回 200（不再是「未知 POST 接口」）",
               body.get("error", "")[:50])
         check(body.get("data", {}).get("record_removed") is True,
               "运行库记录一并清除", body.get("data"))
-        left = [i["instance_id"] for i in req("/api/instances", port=port)[1]["data"]]
+        left = [i["instance_id"] for i in req("/api/ota/instances", port=port)[1]["data"]]
         check("inst-crud" not in left, "实例从列表消失", left)
         check(not os.path.isfile(os.path.join(cfg, "instances", "inst-crud.yaml")),
               "配置文件同时删除", "instances/inst-crud.yaml")
 
         # ---- 4. 再删 -> 404 ----
-        code, body, _ = req("/api/config/instances/delete", "POST",
+        code, body, _ = req("/api/ota/config/instances/delete", "POST",
                             {"instance_id": "inst-crud"}, port=port)
         check(code == 404, "重复删除返回 404", body.get("error", "")[:40])
 
         # ---- 5. 锁定实例不能删 ----
-        runs = req("/api/runs", port=port)[1]["data"]
+        runs = req("/api/ota/runs", port=port)[1]["data"]
         locked = [r for r in runs if not r.get("closed")]
         victim = locked[0]["instance_id"] if locked else ""
         if victim:
-            code, body, _ = req("/api/config/instances/delete", "POST",
+            code, body, _ = req("/api/ota/config/instances/delete", "POST",
                                 {"instance_id": victim}, port=port)
             check(code == 409, "锁定实例拒绝删除", body.get("error", "")[:40])
         else:
             check(True, "锁定实例拒绝删除", "无锁定实例，跳过")
 
         # ---- 6. 脚本集：建 -> 删 -> 再删 404 ----
-        code, body, _ = req("/api/scripts/create", "POST",
+        code, body, _ = req("/api/ota/scripts/create", "POST",
                             {"set_id": "tmp-crud", "version": "0.0.1"}, port=port)
         check(code == 200, "新建脚本集", body.get("error", "")[:40])
         tdir = os.path.join(cfg, "scripts", "tmp-crud", "0.0.1")
         check(os.path.isdir(tdir), "脚本集目录建立", "scripts/tmp-crud/0.0.1")
-        code, body, _ = req("/api/scripts/delete", "POST",
+        code, body, _ = req("/api/ota/scripts/delete", "POST",
                             {"set_id": "tmp-crud", "version": "0.0.1"}, port=port)
         check(code == 200, "删除未引用脚本集", body.get("error", "")[:40])
         check(not os.path.isdir(tdir), "目录真的消失（不是假报成功）",
               os.path.isdir(tdir))
         check(not os.path.isdir(os.path.dirname(tdir)), "空父目录一并清理",
               os.path.dirname(tdir))
-        code, body, _ = req("/api/scripts/delete", "POST",
+        code, body, _ = req("/api/ota/scripts/delete", "POST",
                             {"set_id": "tmp-crud", "version": "0.0.1"}, port=port)
         check(code == 404, "重复删除脚本集 404", body.get("error", "")[:40])
 
         # ---- 7. 被引用的脚本集拒绝删除 ----
         # 先让一个实例指向 example-mcu/1.0.0（base 已经这么配了）
-        req("/api/config/instances", "POST", base, port=port)
-        code, body, _ = req("/api/scripts/delete", "POST",
+        req("/api/ota/config/instances", "POST", base, port=port)
+        code, body, _ = req("/api/ota/scripts/delete", "POST",
                             {"set_id": "example-mcu", "version": "1.0.0"}, port=port)
         err = (body.get("error") or "")
         check(code == 409, "被引用的脚本集拒绝删除", err[:60])
@@ -1048,14 +1048,14 @@ def s17():
               "拒绝时目录未被破坏", "example-mcu/1.0.0")
 
         # ---- 8. force 才允许 ----
-        code, body, _ = req("/api/scripts/delete", "POST",
+        code, body, _ = req("/api/ota/scripts/delete", "POST",
                             {"set_id": "example-mcu", "version": "1.0.0", "force": True},
                             port=port)
         check(code == 200 and body.get("data", {}).get("referenced_by") == ["inst-crud"],
               "force 删除并在返回里列出引用者", body.get("data", {}).get("referenced_by"))
 
         # ---- 9. 删除留审计 ----
-        types = [e["event_type"] for e in req("/api/audit?last=50", port=port)[1]["data"]["events"]]
+        types = [e["event_type"] for e in req("/api/ota/audit?last=50", port=port)[1]["data"]["events"]]
         check("instance_config_deleted" in types, "删实例留审计",
               [t for t in types if "delete" in t][:3])
         check("script_set_deleted" in types, "删脚本集留审计",
@@ -1079,7 +1079,7 @@ def s18():
     setfile = os.path.join(cfg, "settings.yaml")
     try:
         # ---- 1. 读设置 ----
-        code, body, _ = req("/api/settings", port=port)
+        code, body, _ = req("/api/ota/settings", port=port)
         d = body.get("data") or {}
         check(code == 200, "读设置返回 200", body.get("error", "")[:60])
         keys = [i["key"] for i in (d.get("items") or [])]
@@ -1094,26 +1094,26 @@ def s18():
               "默认只读启动", (d.get("values") or {}).get("web.writable"))
 
         # ---- 2. 只读模式下改运行参数：拒绝 ----
-        code, body, _ = req("/api/settings", "POST",
+        code, body, _ = req("/api/ota/settings", "POST",
                             {"values": {"executor.stale_after": 90}}, port=port)
         err = body.get("error") or ""
         check(code == 403, "只读模式拒绝改运行参数", err[:60])
         check("unlock" in err, "错误里说明怎么解锁", err[:60])
 
         # ---- 3. 只读模式下开写但不带 unlock：拒绝 ----
-        code, body, _ = req("/api/settings", "POST",
+        code, body, _ = req("/api/ota/settings", "POST",
                             {"values": {"web.writable": True}}, port=port)
         check(code == 403, "开写必须显式 unlock",
               (body.get("error") or "")[:60])
 
         # ---- 4. 带 unlock 解锁 ----
-        code, body, _ = req("/api/settings", "POST",
+        code, body, _ = req("/api/ota/settings", "POST",
                             {"values": {"web.writable": True}, "unlock": True,
                              "operator": "e2e"}, port=port)
         r = body.get("data") or {}
         check(code == 200 and (r.get("changed") or {}).get("web.writable"),
               "解锁成功并报出变更项", r.get("changed"))
-        check(req("/api/health", port=port)[1]["data"]["writable"] is True,
+        check(req("/api/ota/health", port=port)[1]["data"]["writable"] is True,
               "解锁后立即变为可写（不用重启）", "")
         with io.open(setfile, encoding="utf-8") as f:
             saved = f.read()
@@ -1121,7 +1121,7 @@ def s18():
               [ln for ln in saved.splitlines() if "writable" in ln])
 
         # ---- 5. 解锁后改运行参数：立即生效 ----
-        code, body, _ = req("/api/settings", "POST",
+        code, body, _ = req("/api/ota/settings", "POST",
                             {"values": {"executor.stale_after": 90,
                                         "audit.rotate_events": 500,
                                         "web.operator_default": "现场A"},
@@ -1130,7 +1130,7 @@ def s18():
         check(code == 200, "改运行参数返回 200", (body.get("error") or "")[:60])
         check((r.get("values") or {}).get("executor.stale_after") == 90,
               "返回体是生效后的值", (r.get("values") or {}).get("executor.stale_after"))
-        code, body, _ = req("/api/settings", port=port)
+        code, body, _ = req("/api/ota/settings", port=port)
         vals = ((body.get("data") or {}).get("values") or {})
         check(vals.get("audit.rotate_events") == 500 and
               vals.get("web.operator_default") == "现场A",
@@ -1141,10 +1141,10 @@ def s18():
         # ---- 6. 非法值 / 未知键：拒绝且不写坏文件 ----
         with io.open(setfile, encoding="utf-8") as f:
             before = f.read()
-        code, body, _ = req("/api/settings", "POST",
+        code, body, _ = req("/api/ota/settings", "POST",
                             {"values": {"executor.stale_after": -5}}, port=port)
         check(code == 400, "越界值被拒", (body.get("error") or "")[:60])
-        code, body, _ = req("/api/settings", "POST",
+        code, body, _ = req("/api/ota/settings", "POST",
                             {"values": {"web.no_such_key": 1}}, port=port)
         check(code == 400 and "no_such_key" in (body.get("error") or ""),
               "未知键被拒并点名", (body.get("error") or "")[:60])
@@ -1153,12 +1153,12 @@ def s18():
         check(before == after, "被拒的写入没有动文件", "")
 
         # ---- 7. 设置变更留审计 ----
-        ev = req("/api/audit?last=60", port=port)[1]["data"]["events"]
+        ev = req("/api/ota/audit?last=60", port=port)[1]["data"]["events"]
         types = [e["event_type"] for e in ev if e.get("event_type") == "settings_updated"]
         check(bool(types), "设置变更留审计", types[:2])
 
         # ---- 8. 版本档删除：被引用拒绝 ----
-        code, body, _ = req("/api/versions/delete", "POST",
+        code, body, _ = req("/api/ota/versions/delete", "POST",
                             {"version_set": "vs-robot-mcu", "version": "1.0.0"},
                             port=port)
         err = body.get("error") or ""
@@ -1166,21 +1166,21 @@ def s18():
         check("robot-mcu-v2" in err, "错误里点名哪个实例在引用", err[:80])
 
         # ---- 9. 未被引用的版本档可以删 ----
-        code, body, _ = req("/api/versions/delete", "POST",
+        code, body, _ = req("/api/ota/versions/delete", "POST",
                             {"version_set": "vs-robot-mcu", "version": "2.0.0"},
                             port=port)
         check(code == 200 and (body.get("data") or {}).get("row_removed") is True,
               "未被引用的版本档删除成功", (body.get("error") or "")[:60])
-        left = [a["version"] for a in req("/api/archives", port=port)[1]["data"]]
+        left = [a["version"] for a in req("/api/ota/archives", port=port)[1]["data"]]
         check("2.0.0" not in left, "版本列表里真的没了", left)
 
         # ---- 10. 重复删除 / 不存在 ----
-        code, body, _ = req("/api/versions/delete", "POST",
+        code, body, _ = req("/api/ota/versions/delete", "POST",
                             {"version_set": "vs-robot-mcu", "version": "2.0.0"},
                             port=port)
         check(code == 404, "重复删除返回 404", (body.get("error") or "")[:60])
 
-        ev = req("/api/audit?last=60", port=port)[1]["data"]["events"]
+        ev = req("/api/ota/audit?last=60", port=port)[1]["data"]["events"]
         types = [e["event_type"] for e in ev]
         check("archive_deleted" in types, "删版本档留审计",
               [t for t in types if "archive" in t][:3])
@@ -1209,7 +1209,7 @@ def s19():
         import yaml
 
         # ---- 1. 表单选项：必须由后端给，且与代码常量一致 ----
-        code, body, _ = req("/api/config/template-schema", port=port)
+        code, body, _ = req("/api/ota/config/template-schema", port=port)
         d = body.get("data") or {}
         check(code == 200, "模板选项接口可用", (body.get("error") or "")[:60])
         got = [e["name"] for e in (d.get("entrypoints") or [])]
@@ -1263,7 +1263,7 @@ def s19():
             "range_concurrency_min": "0", "range_concurrency_max": "100",
             "range_concurrency_default": "1",
         }
-        code, body, _ = req("/api/config/template", "POST",
+        code, body, _ = req("/api/ota/config/template", "POST",
                             {"kind": "type", "name": "e2e_sensor", "fields": tf,
                              "operator": "e2e"}, port=port)
         r = body.get("data") or {}
@@ -1294,7 +1294,7 @@ def s19():
             (dict(tf, script_entrypoints=["apply_update"]), "缺强制入口被拒", "precheck"),
             (dict(tf, artifact_format=""), "缺必需声明被拒", "artifact_format"),
         ):
-            code, body, _ = req("/api/config/template", "POST",
+            code, body, _ = req("/api/ota/config/template", "POST",
                                 {"kind": "type", "name": bad["type_id"],
                                  "fields": bad, "operator": "e2e"}, port=port)
             err = body.get("error") or ""
@@ -1322,7 +1322,7 @@ def s19():
             "create_requires": list(before["run_lifecycle"]["create_requires"]),
             "timestamp_monotonic": True,
         }
-        code, body, _ = req("/api/config/template", "POST",
+        code, body, _ = req("/api/ota/config/template", "POST",
                             {"kind": "rules", "name": "rules", "fields": rf,
                              "operator": "e2e"}, port=port)
         check(code == 200, "表单保存元规则模板", (body.get("error") or "")[:80])
@@ -1343,7 +1343,7 @@ def s19():
 
         # ---- 5. 顶层与类型级强制入口是两个独立声明 ----
         rf2 = dict(rf, type_required_script_entrypoints=["precheck", "apply_update"])
-        code, body, _ = req("/api/config/template", "POST",
+        code, body, _ = req("/api/ota/config/template", "POST",
                             {"kind": "rules", "name": "rules", "fields": rf2,
                              "operator": "e2e"}, port=port)
         with io.open(os.path.join(cfg, "rules.schema.yaml"), encoding="utf-8") as f:
@@ -1355,7 +1355,7 @@ def s19():
               (got["required_script_entrypoints"],
                got["type_template_schema"]["required_script_entrypoints"]))
         # 还原，避免影响后面的脚本集导入断言
-        req("/api/config/template", "POST",
+        req("/api/ota/config/template", "POST",
             {"kind": "rules", "name": "rules", "fields": rf, "operator": "e2e"},
             port=port)
 
@@ -1371,7 +1371,7 @@ def s19():
                       "content": "script_set_id: e2e-set\nscript_version: 1.0.0\n"
                                  "script_hash: \"sha256:\"\nfiles: []\n"})
         files.append({"name": "README.md", "content": "# 会被拒\n"})
-        code, body, _ = req("/api/scripts/import-files", "POST",
+        code, body, _ = req("/api/ota/scripts/import-files", "POST",
                             {"set_id": "e2e-set", "version": "1.0.0",
                              "files": files, "operator": "e2e"}, port=port)
         r = body.get("data") or {}
@@ -1394,7 +1394,7 @@ def s19():
               "非脚本文件被跳过并点名", r.get("skipped"))
 
         # ---- 7. 覆盖保护 ----
-        code, body, _ = req("/api/scripts/import-files", "POST",
+        code, body, _ = req("/api/ota/scripts/import-files", "POST",
                             {"set_id": "e2e-set", "version": "1.0.0",
                              "files": [{"name": "precheck.py", "content": "x=1\n"}],
                              "operator": "e2e"}, port=port)
@@ -1405,7 +1405,7 @@ def s19():
         # ---- 8. 路径穿越被拒 ----
         # 必须搭一个合法文件：只给穿越文件时，整批会先因"没有可识别的文件"
         # 被拒，测到的就不是穿越判定了。
-        code, body, _ = req("/api/scripts/import-files", "POST",
+        code, body, _ = req("/api/ota/scripts/import-files", "POST",
                             {"set_id": "e2e-set", "version": "1.0.0",
                              "files": [{"name": "../../etc/precheck.py", "content": "x"},
                                        {"name": "simulation.yaml",
@@ -1417,7 +1417,7 @@ def s19():
               "带 .. 的文件名整条拒绝", r2.get("skipped"))
 
         # ---- 9. 审计留痕 ----
-        ev = req("/api/audit?last=80", port=port)[1]["data"]["events"]
+        ev = req("/api/ota/audit?last=80", port=port)[1]["data"]["events"]
         types = [e["event_type"] for e in ev]
         check("config_template_saved" in types, "表单保存留审计",
               [t for t in types if "config" in t][:3])

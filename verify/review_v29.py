@@ -571,7 +571,7 @@ def s12():
     t.start()
     for _ in range(60):
         try:
-            urllib.request.urlopen("http://127.0.0.1:%d/api/health" % port, timeout=1).read()
+            urllib.request.urlopen("http://127.0.0.1:%d/api/ota/health" % port, timeout=1).read()
             break
         except Exception:
             time.sleep(0.2)
@@ -588,45 +588,45 @@ def s12():
             return resp.status, data
 
     js = {"Content-Type": "application/json"}
-    st, body = raw("POST", "/api/tick", "{}", {"Content-Type": "text/plain"})
+    st, body = raw("POST", "/api/ota/tick", "{}", {"Content-Type": "text/plain"})
     check(st == 415, "非 JSON 写请求被拒", "%s %s" % (st, body.get("error", "")[:30]))
-    st, body = raw("POST", "/api/tick", "{}", dict(js, **{"Sec-Fetch-Site": "cross-site"}))
+    st, body = raw("POST", "/api/ota/tick", "{}", dict(js, **{"Sec-Fetch-Site": "cross-site"}))
     check(st == 403, "cross-site 写请求被拒", st)
-    st, body = raw("POST", "/api/tick", "{}", dict(js, **{"Origin": "http://evil.example"}))
+    st, body = raw("POST", "/api/ota/tick", "{}", dict(js, **{"Origin": "http://evil.example"}))
     check(st == 403, "Origin 不匹配被拒", st)
-    st, body = raw("POST", "/api/tick", "{}", js)
+    st, body = raw("POST", "/api/ota/tick", "{}", js)
     check(st == 200 and body.get("ok"), "同源/无 Origin 的命令行请求正常", st)
 
     big = json.dumps({"pad": "x" * (2 * 1024 * 1024)})
     try:
-        st, body = raw("POST", "/api/tick", big, js)
+        st, body = raw("POST", "/api/ota/tick", big, js)
     except (ConnectionError, http.client.RemoteDisconnected, OSError) as exc:
         # 服务端在读请求体之前就回 413 并断开，客户端继续写会收到 RST
         st, body = 413, {"error": "连接被重置: %s" % type(exc).__name__}
     check(st == 413, "超大请求体被拒", st)
 
-    st, body = raw("GET", "/api/audit?offset=abc")
+    st, body = raw("GET", "/api/ota/audit?offset=abc")
     check(st == 400, "非法分页参数返回 400", st)
-    st, body = raw("POST", "/api/runs", json.dumps({"operator": "x"}), js)
+    st, body = raw("POST", "/api/ota/runs", json.dumps({"operator": "x"}), js)
     check(st == 400, "建单缺字段返回 400", "%s %s" % (st, body.get("error", "")[:30]))
-    st, body = raw("POST", "/api/config/instances",
+    st, body = raw("POST", "/api/ota/config/instances",
                    json.dumps({"instance_id": "i1", "type_id": "../../etc/passwd",
                                "device_type": "d"}), js)
     check(st == 400, "type_id 路径穿越被拒", st)
-    st, body = raw("POST", "/api/config/instances/i1/delete",
+    st, body = raw("POST", "/api/ota/config/instances/i1/delete",
                    json.dumps({"instance_id": "../../secret"}), js)
     check(st == 400, "删除接口 instance_id 穿越被拒", st)
-    st, body = raw("GET", "/api/bundle/inspect?path=" + urllib.parse.quote(
+    st, body = raw("GET", "/api/ota/bundle/inspect?path=" + urllib.parse.quote(
         "C:/Windows/win.ini"))
     check(st == 400, "迁移包只接受 bundles/ 下的文件名", st)
-    st, body = raw("POST", "/api/bundle/create",
+    st, body = raw("POST", "/api/ota/bundle/create",
                    json.dumps({"instance_id": "inst-robot-mcu-v2",
                                "output": "C:/tmp/evil.tar.gz"}), js)
     check(st == 400, "迁移包输出路径越界被拒", st)
-    st, body = raw("GET", "/api/bundle/list")
+    st, body = raw("GET", "/api/ota/bundle/list")
     check(st == 200 and isinstance(body.get("data"), list), "迁移包列表接口可用", st)
 
-    st, body = raw("GET", "/api/health")
+    st, body = raw("GET", "/api/ota/health")
     check(st == 200 and body["data"].get("audit_chain") is True and "audit_events" in body["data"],
           "health 真实探活", body["data"])
 

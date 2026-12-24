@@ -1034,10 +1034,10 @@ WRONG_HW 显示 SUCCESS 而 error_code 为空。已修复为拒绝时传不在�
 
 Web 新增：
 
-- `POST /api/config/instances`：创建/更新实例配置
+- `POST /api/ota/config/instances`：创建/更新实例配置
   先按元规则模板校验类型模板与实例，锁定中的实例拒绝覆盖（409），
   写 YAML 后重新注册实例并记审计
-- `POST /api/config/instances/<id>/delete`：删除实例配置
+- `POST /api/ota/config/instances/<id>/delete`：删除实例配置
   锁定实例拒绝删除，删除记审计
 
 界面在实例视图提供"新增实例"表单和每张卡的"删除"按钮。
@@ -1045,8 +1045,8 @@ Web 新增：
 ### 23.3 模拟控制台
 
 - `ota/sim_registry.py` 注册 16 个可复现场景（扩展模拟 + 多实例 + 功能矩阵）
-- `GET /api/simulation/catalog` 列出场景名、说明、预期断言数
-- `POST /api/simulation/run` 运行指定场景，返回结果与耗时
+- `GET /api/ota/simulation/catalog` 列出场景名、说明、预期断言数
+- `POST /api/ota/simulation/run` 运行指定场景，返回结果与耗时
 - 界面新增"模拟控制台"标签：选择场景、点击运行、查看结构化输出
 
 ### 23.4 实测发现
@@ -1097,10 +1097,10 @@ v2.8 把界面从"功能页"升级为可日常使用的控制台，同时保持�
 
 | 接口 | 用途 |
 |---|---|
-| `GET /api/meta` | 节点、级别、写模式、能力开关、配置根 |
-| `GET /api/audit` | `offset/limit/type/actor/q` 服务端分页与过滤，兼容 `last` |
-| `GET /api/runs/<id>/timeline` | 该切换单的完整审计时间线 |
-| `GET /api/config/manifests` | manifests 目录清单与逐文件校验结果 |
+| `GET /api/ota/meta` | 节点、级别、写模式、能力开关、配置根 |
+| `GET /api/ota/audit` | `offset/limit/type/actor/q` 服务端分页与过滤，兼容 `last` |
+| `GET /api/ota/runs/<id>/timeline` | 该切换单的完整审计时间线 |
+| `GET /api/ota/config/manifests` | manifests 目录清单与逐文件校验结果 |
 
 响应头新增 CSP（`script-src 'self'`，禁止内联脚本）、`X-Frame-Options: DENY`、
 `Referrer-Policy: no-referrer`。前端不含 `onclick` 内联事件，全部走事件委托。
@@ -1886,7 +1886,7 @@ elif rules is not None:
 于是把两件事分开，并且**在界面上写明范围**：
 
 - `chain_valid()` → 徽标改成「本视图链有效」，旁边标出段数与总字节；
-- `GET /api/audit/verify` + 审计页「校验全链」按钮 → 跨段读全部文件、逐条重算；
+- `GET /api/ota/audit/verify` + 审计页「校验全链」按钮 → 跨段读全部文件、逐条重算；
 - `ota audit --all` / `AuditLog.verify_all()` → 同样的全链校验，命令行侧。
 
 S15 里有一条断言专门锁这个语义：把封存段改坏之后，全链校验必须失败，
@@ -1993,13 +1993,13 @@ v2.12.0 加了 `ota audit-rotate`，v2.12.1 修了四个问题，都只在命令
 
 ### 36.2 三个入口与它们的边界
 
-- `GET /api/scripts/check?set=&version=` —— 读 `rules.schema.yaml`，带模板校验，
+- `GET /api/ota/scripts/check?set=&version=` —— 读 `rules.schema.yaml`，带模板校验，
   返回体里 `rules_applied` 明示是否用了模板。只读可用，因为不执行任何脚本。
-- `POST /api/scripts/selftest` —— **会真实起子进程跑七个入口**。与其它写接口一样
+- `POST /api/ota/scripts/selftest` —— **会真实起子进程跑七个入口**。与其它写接口一样
   要求 `--writable`，只读实例 403。不额外加固：Web 本来就能上传 zip 脚本集，能
   上传就能让执行器跑它们，多这一层没有安全收益。但挡住它的意义是防误点 ——
   界面投在大屏上时，不该因为手滑就跑一遍业务脚本。
-- `POST /api/audit/rotate` —— 归档流程第一步（先封存，再拷走 `audit-*.wal`，
+- `POST /api/ota/audit/rotate` —— 归档流程第一步（先封存，再拷走 `audit-*.wal`，
   否则要归档的部分还在活动段里、还在被写）。
 
 封存被拒有三种互不相同的原因，必须分别报出来：
@@ -2292,12 +2292,12 @@ G9 执行期锁定还没释放，同一实例建不了新单。这条约束是�
 ```python
 for _ in range(30):
     try:
-        req("/api/health", port=port); return p     # 有响应就算起来了
+        req("/api/ota/health", port=port); return p     # 有响应就算起来了
     except Exception: time.sleep(0.1)
 ```
 
 端口若被别的进程占着 —— 上一个脚本残留的服务、开发机上手工起的 `ota web` ——
-那个服务同样应答 `/api/health`，于是这里**误判启动成功**，后面整组断言跑在别人的
+那个服务同样应答 `/api/ota/health`，于是这里**误判启动成功**，后面整组断言跑在别人的
 数据上。这比启动失败更危险：它可能"绿"，也可能莫名其妙地红，取决于别人的库里有什么。
 
 `PORT = 18300 + os.getpid() % 500` 让这件事变得可能：PID 会复用，撞上残留端口不奇怪。

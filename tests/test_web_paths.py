@@ -6,7 +6,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
-from ota_web.server import MAX_UPLOAD_BODY, OtaHandler, WebState, body_limit
+from ota_web.server import ApiError, MAX_UPLOAD_BODY, OtaHandler, WebState, body_limit
 
 
 class WebPathBoundaryTests(unittest.TestCase):
@@ -23,9 +23,11 @@ class WebPathBoundaryTests(unittest.TestCase):
 
     def test_versioned_upload_path_keeps_upload_limit(self):
         self.assertEqual(body_limit(OtaHandler._api_path("/api/ota/scripts/upload")), MAX_UPLOAD_BODY)
-        self.assertEqual(body_limit(OtaHandler._api_path("/api/scripts/upload")), MAX_UPLOAD_BODY)
+        self.assertEqual(body_limit("scripts/upload"), MAX_UPLOAD_BODY)
+        with self.assertRaises(ApiError):
+            OtaHandler._api_path("/api/scripts/upload")
 
-    def test_legacy_and_versioned_api_namespaces_share_one_route(self):
+    def test_only_versioned_api_namespace_is_public(self):
         with tempfile.TemporaryDirectory() as root:
             class Endpoint(OtaHandler):
                 state = WebState(os.path.join(root, "state"), node_id="edge",
@@ -36,19 +38,24 @@ class WebPathBoundaryTests(unittest.TestCase):
                 thread.start()
                 try:
                     base = "http://127.0.0.1:%d" % server.server_port
-                    values = []
-                    for path in ("/api/health", "/api/ota/health", "/api/ota/health/"):
-                        with urlopen(base + path) as response:
-                            self.assertEqual(response.status, 200)
-                            values.append(json.loads(response.read())["data"])
-                    self.assertEqual(values[0]["status"], values[1]["status"])
-                    self.assertEqual(values[0]["node"], values[1]["node"])
-                    with urlopen(base + "/api/meta") as response:
-                        legacy = json.loads(response.read())["data"]
+                    with self.assertRaises(Exception) as ctx:
+                        urlopen(base + "/api/health")
+                    self.assertEqual(getattr(ctx.exception, "code", None), 404)
+                    with urlopen(base + "/api/ota/health") as response:
+                        self.assertEqual(response.status, 200)
+                        data = json.loads(response.read())["data"]
+                    self.assertEqual(data["node"], "edge")
+                    with self.assertRaises(Exception) as ctx:
+                        urlopen(base + "/api/meta")
+                    self.assertEqual(getattr(ctx.exception, "code", None), 404)
+                    old_post = Request(base + "/api/tick", data=b"{}",
+                                       headers={"Content-Type": "application/json"}, method="POST")
+                    with self.assertRaises(Exception) as ctx:
+                        urlopen(old_post)
+                    self.assertEqual(getattr(ctx.exception, "code", None), 404)
                     with urlopen(base + "/api/ota/meta") as response:
                         versioned = json.loads(response.read())["data"]
-                    self.assertEqual(legacy["api_base"], "/api/ota")
-                    self.assertEqual(legacy["node"], versioned["node"])
+                    self.assertEqual(versioned["api_base"], "/api/ota")
                     head = Request(base + "/api/ota/health", method="HEAD")
                     with urlopen(head) as response:
                         self.assertEqual(response.status, 200)

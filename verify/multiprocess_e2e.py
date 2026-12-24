@@ -73,7 +73,7 @@ def spawn(args, log_name):
 
 
 def api(port, path, method="GET", body=None, timeout=10):
-    url = "http://127.0.0.1:%d/api/%s" % (port, path.lstrip("/"))
+    url = "http://127.0.0.1:%d/api/ota/%s" % (port, path.lstrip("/"))
     data = None
     headers = {}
     if body is not None:

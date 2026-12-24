@@ -614,7 +614,7 @@ def check_template_forms(b):
         check(False, "脚本导入面板能打开", "弹窗没出现")
 
     # 清掉这次检查建出来的类型，避免演示数据越跑越脏
-    b.js("""fetch('/api/config/file/delete',{method:'POST',
+    b.js("""fetch('/api/ota/config/file/delete',{method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({kind:'type',name:'%s',operator:'browser-check'})})""" % tid)
     time.sleep(0.6)
@@ -710,7 +710,7 @@ def main(argv=None):
 
     base = args.base.rstrip("/")
     try:
-        with urllib.request.urlopen(base + "/api/health", timeout=4) as r:
+        with urllib.request.urlopen(base + "/api/ota/health", timeout=4) as r:
             payload = json.load(r)
     except Exception as e:
         print("连不上 %s：%s" % (base, e))

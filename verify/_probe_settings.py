@@ -7,8 +7,8 @@
     所以这里一律**在页面上点和改**，然后回到服务端状态确认真的变了。
 
 判据：
-    1. 设置页改动 → config/settings.yaml 落盘 + /api/health 的可写状态变化
-    2. 版本档抽屉里的删除 → /api/archives 列表里真的没了
+    1. 设置页改动 → config/settings.yaml 落盘 + /api/ota/health 的可写状态变化
+    2. 版本档抽屉里的删除 → /api/ota/archives 列表里真的没了
     3. 全程没有 console 异常（页面崩了也会"看起来能用"）
 
 用法：
@@ -60,7 +60,7 @@ def free_port():
 
 
 def g(base, path):
-    with urllib.request.urlopen(base + "/api/" + path, timeout=6) as r:
+    with urllib.request.urlopen(base + "/api/ota/" + path, timeout=6) as r:
         return json.load(r).get("data")
 
 

@@ -25,7 +25,7 @@ def post(parent, frame, token="", timeout=5):
         headers["Authorization"] = "Bearer " + token
     client = connection(url.hostname, url.port, timeout=timeout)
     try:
-        client.request("POST", "/api/cascade", json.dumps(frame).encode(), headers)
+        client.request("POST", "/api/ota/cascade", json.dumps(frame).encode(), headers)
         response = client.getresponse()
         if response.status != 200:
             raise ValueError("上级接收失败 HTTP %d" % response.status)

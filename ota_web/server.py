@@ -30,7 +30,7 @@ MAX_UPLOAD_BODY = 16 << 20          # 脚本集 zip 上传 16 MB
 
 
 def body_limit(path: str) -> int:
-    """按端点返回请求体上限。path 已去掉 /api/ 前缀。"""
+    """按端点返回请求体上限。path 已去掉 /api/ota/ 前缀。"""
     if path == "scripts/upload":
         return MAX_UPLOAD_BODY
     if path in ("config/file", "scripts/file", "versions/upload"):
@@ -325,20 +325,13 @@ class OtaHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _api_path(path: str) -> str:
-        """Normalize both legacy ``/api/<resource>`` and versioned ``/api/ota/<resource>``.
-
-        ``/api/ota`` is a compatibility namespace, not a second implementation.
-        Keeping one internal resource path prevents body limits, auth and routing
-        from drifting between the two public forms.
-        """
-        if path.startswith("/api/"):
-            path = path[5:]
-        elif path == "/api":
-            path = ""
-        if path == "ota":
+        """Return the resource below the sole public ``/api/ota`` namespace."""
+        if path == "/api/ota":
             return ""
-        if path.startswith("ota/"):
-            path = path[4:]
+        if path.startswith("/api/ota/"):
+            path = path[len("/api/ota/"):]
+        else:
+            raise ApiError(404, "API path must use /api/ota")
         # Treat a trailing slash as presentation detail, while preserving the
         # root namespace itself.
         return path.rstrip("/")
@@ -349,11 +342,14 @@ class OtaHandler(BaseHTTPRequestHandler):
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(p.query).items()}
-            rel = self._api_path(path)
+            is_api = path == "/api/ota" or path.startswith("/api/ota/")
+            if (path == "/api" or path.startswith("/api/")) and not is_api:
+                raise ApiError(404, "API path must use /api/ota")
+            rel = self._api_path(path) if is_api else ""
             body = self._body(body_limit(rel)) if method == "POST" else {}
             if method == "POST":
                 self._check_write_request()
-            if path.startswith("/api/") or path == "/api":
+            if is_api:
                 result = self._api(method, rel, query, body)
                 self._send(200, {"ok": True, "data": result})
             elif method == "GET" and (path == "/" or path == "/index.html"):
@@ -399,8 +395,10 @@ class OtaHandler(BaseHTTPRequestHandler):
             self._auth()
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
-            if path.startswith("/api/") or path == "/api":
+            if path == "/api/ota" or path.startswith("/api/ota/"):
                 self._api("GET", self._api_path(path), {}, {})
+            elif path.startswith("/api/") or path == "/api":
+                raise ApiError(404, "API path must use /api/ota")
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()

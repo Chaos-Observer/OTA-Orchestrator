@@ -33,7 +33,7 @@ python -m ota.cli web --home line-a --writable --port 8080
 python -m ota.cli --config-root ./config --state-root ./state plan
 ```
 
-推荐 API 根路径为 `/api/ota/...`，例如 `GET /api/ota/health`。既有 `/api/...` 地址继续兼容，两种路径进入同一鉴权、请求体限制和路由实现。health 会回报当前节点身份属性、级联方向、配置根目录、状态根目录和审计链状态。启动多个节点时为每个节点指定独立的 `--home` 或 `--state-root`。
+唯一 API 根路径为 `/api/ota/...`，例如 `GET /api/ota/health`。`/api/...` 不提供兼容入口，调用方必须使用完整命名空间。health 会回报当前节点身份属性、级联方向、配置根目录、状态根目录和审计链状态。启动多个节点时为每个节点指定独立的 `--home` 或 `--state-root`。
 
 ```python
 from ota import make_framework
