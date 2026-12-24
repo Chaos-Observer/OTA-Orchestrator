@@ -1,0 +1,11 @@
+script_set_id: field-rehearsal-adapter
+script_version: "1.0.0"
+script_hash: sha256:field-rehearsal
+files:
+  - precheck.py
+  - fetch_artifacts.py
+  - build_manifest.py
+  - apply_update.py
+  - self_accept.py
+  - handle_failure.py
+  - handle_rollback.py

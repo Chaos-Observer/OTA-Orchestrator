@@ -1,0 +1,70 @@
+# Declarative field profiles. The core framework does not know these transport names.
+cascade:
+  level_1:
+    - can
+    - uart
+    - deb
+  level_2:
+    - usb
+    - network
+categories:
+  can:
+    folder: CAN
+    instance: field-glove-can
+    device_type: field-glove-can
+    type_id: mcu_firmware
+    transport: can
+    hw_model: field-glove-can
+    params:
+      interfaces: [can0, can1]
+      tx_id: 18
+      rx_id: 19
+  uart:
+    folder: UART
+    instance: field-gripper-uart
+    device_type: field-gripper-uart
+    type_id: mcu_firmware
+    transport: uart
+    hw_model: field-gripper-uart
+    params:
+      port: CONFIGURE_ME
+      baud: 115200
+      protocol: ymodem
+  deb:
+    folder: DEB
+    instance: field-puppeteer-deb
+    device_type: field-linux-host
+    type_id: linux_package
+    transport: ssh
+    hw_model: field-linux-host
+    adapter_ready: false
+    params:
+      host: CONFIGURE_ME
+      package_manager: dpkg
+      service: puppeteer
+      adapter_ready: false
+  usb:
+    folder: USB
+    instance: field-glove-usb
+    device_type: field-glove-usb
+    type_id: mcu_firmware
+    transport: usb-dfu
+    hw_model: field-glove-usb
+    params:
+      port: AUTO
+      dfu_vid: '0483'
+      dfu_pid: DF11
+      app_start_addr: '0x08006000'
+  network:
+    folder: 网口
+    instance: field-aiplc-network
+    device_type: field-aiplc-network
+    type_id: network_bundle
+    transport: network
+    hw_model: field-aiplc-network
+    adapter_ready: false
+    params:
+      host: CONFIGURE_ME
+      protocol: udp
+      port: 0
+      adapter_ready: false
