@@ -236,6 +236,14 @@ def s2():
     os.makedirs(d, exist_ok=True)
     p = start(PORT + 1, token="secret", name="auth")
     try:
+        for asset in ("/", "/index.html", "/app.js", "/text.js", "/style.css"):
+            code, body, _ = req(asset, port=PORT + 1)
+            check(code == 200 and bool(body), "未登录可加载界面 " + asset, code)
+        for path in ("/api/ota/settings", "/api/ota/instances", "/api/ota/devices"):
+            code, body, _ = req(path, port=PORT + 1)
+            check(code == 401 and not body["ok"], "认证前不可读 " + path, code)
+        code, body, _ = req("/api/ota/runs", "POST", {}, port=PORT + 1)
+        check(code == 401 and not body["ok"], "认证前不可提交任务", code)
         code, body, _ = req("/api/ota/health", port=PORT + 1)
         check(code == 401 and not body["ok"], "无 token 被拒", body)
         code, body, _ = req("/api/ota/health", token="bad", port=PORT + 1)

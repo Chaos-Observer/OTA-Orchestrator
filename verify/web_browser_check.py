@@ -98,7 +98,8 @@ class Browser(object):
         os.makedirs(out_dir, exist_ok=True)
         prof = os.path.join(out_dir, "profile")
         self.proc = subprocess.Popen(
-            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+            [chrome, "--headless=new", "--disable-gpu",
+             *(["--no-sandbox"] if hasattr(os, "geteuid") and os.geteuid() == 0 else []),
              "--remote-debugging-port=%d" % port, "--user-data-dir=" + prof,
              "--window-size=1440,1000", "--hide-scrollbars", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -120,7 +121,7 @@ class Browser(object):
             self.proc.terminate()
             raise RuntimeError("连不上 Chrome 调试端口 %d" % port)
         import websocket                      # 局部导入：没装也不影响其它验证脚本
-        self.ws = websocket.create_connection(ws_url, timeout=40)
+        self.ws = websocket.create_connection(ws_url, timeout=40, suppress_origin=True)
         self.seq = 0
         self.send("Runtime.enable")
         self.send("Log.enable")

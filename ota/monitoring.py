@@ -160,7 +160,10 @@ def _run_probe(inst, target, cfg, token, fallback):
         raise ValueError(str(frame["error_code"]))
     validate_frame(frame, ctx)
     if frame["status"] != "SUCCESS":
-        raise ValueError(frame.get("error_code") or frame["status"])
+        reason = frame.get("error_code") or frame["status"]
+        if frame.get("message"):
+            reason += ": " + frame["message"]
+        raise ValueError(reason)
     return _validated(frame.get("data"))
 
 
@@ -207,11 +210,11 @@ def probe(fw, iid, did, fallback="", automatic=False, actor="operator"):
         latest["probe_error"] = error
         if not error and latest.get("observed_at") == state.get("observed_at"):
             _observe(fw, iid, did, latest, data, "probe", fw.clock(), actor)
-        else:
-            _save(fw, iid, did, latest)
+            return dict(device_id=did, result="ok", online=data["online"], error="")
+        _save(fw, iid, did, latest)
         if error:
             fw._audit("device_probe_failed", actor, dict(instance_id=iid, device_id=did))
-        return dict(device_id=did, result="failed" if error else "ok", error=error)
+        return dict(device_id=did, result="failed" if error else "changed", error=error)
 
 
 def poll_due(fw, fallback=""):

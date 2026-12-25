@@ -25,8 +25,10 @@ class Monitoring(unittest.TestCase):
 
     def test_daemon_polls_real_program_without_creating_run(self):
         d = Daemon(self.fw)
-        self.assertEqual(d.step()["probe"]["result"], "ok")
-        self.assertEqual(d.step()["probe"]["result"], "ok")
+        for online in (True, False):
+            result = d.step()["probe"]
+            self.assertEqual(result["result"], "ok")
+            self.assertIs(result["online"], online)
         self.assertIsNone(d.step()["probe"])
         self.assertEqual([r["activity"] for r in inventory(self.fw)], ["online", "offline", "unknown"])
         self.assertFalse(self.fw.store.list_runs())
@@ -40,7 +42,9 @@ class Monitoring(unittest.TestCase):
         self.assertEqual(probe(self.fw, self.iid, "a")["result"], "ok")
         self.now += 5
         with patch("ota.monitoring.invoke_script", return_value={"error_code": "timeout"}):
-            self.assertEqual(probe(self.fw, self.iid, "a")["result"], "failed")
+            failed = probe(self.fw, self.iid, "a")
+            self.assertEqual(failed["result"], "failed")
+            self.assertNotIn("online", failed)
         state = inventory(self.fw)[0]
         self.assertEqual(state["last_seen_at"], 1000)
         self.assertEqual(state["last_probe_at"], 1005)
@@ -84,7 +88,9 @@ class Monitoring(unittest.TestCase):
             return {"online": True}
 
         with patch("ota.monitoring._run_probe", side_effect=incoming):
-            probe(self.fw, self.iid, "a")
+            result = probe(self.fw, self.iid, "a")
+            self.assertEqual(result["result"], "changed")
+            self.assertNotIn("online", result)
         self.assertEqual(inventory(self.fw, self.iid)[0]["activity"], "offline")
         self.assertTrue(peer.claim_task(run.run_id, run.tasks[0].task_id, "worker"))
         self.assertEqual(probe(self.fw, self.iid, "a")["result"], "busy")

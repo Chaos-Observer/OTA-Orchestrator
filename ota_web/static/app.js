@@ -218,10 +218,44 @@ async function api(path, body) {
   var d;
   try { d = await r.json(); } catch (e) { throw new Error("响应不是 JSON（HTTP " + r.status + "）"); }
   if (!d.ok) {
-    if (r.status === 401) { openSettings("认证失败，请输入访问 token"); }
+    if (r.status === 401 && token === sessionStorage.getItem("ota.token")) openAccess();
     throw new Error(d.error || ("HTTP " + r.status));
   }
   return d.data;
+}
+
+function openAccess() {
+  if ($("login-token")) return;
+  sessionStorage.removeItem("ota.token");
+  openModal({
+    title: "连接节点",
+    body: '<form id="login-form"><div class="field"><label for="login-token">访问令牌</label>' +
+      '<input id="login-token" class="input" type="password" autocomplete="off" required></div>' +
+      '<p class="muted" id="login-note" role="status">输入该节点的 Web 令牌。令牌仅保存在当前标签页。</p></form>',
+    foot: '<button class="btn btn-primary" id="login-connect" type="submit" form="login-form">连接</button>'
+  });
+  var form = $("login-form"), input = $("login-token"), note = $("login-note"), button = $("login-connect");
+  form.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    if (button.disabled) return;
+    var value = input.value.trim();
+    if (!value) { note.textContent = "请输入访问令牌"; return; }
+    button.disabled = true;
+    note.textContent = "正在验证…";
+    try {
+      var res = await fetch("/api/ota/health", {headers: {Authorization: "Bearer " + value}});
+      if (!res.ok || !(await res.json()).ok) {
+        note.textContent = res.status === 401 ? "令牌无效，请重新输入" : "无法连接节点，请稍后重试";
+        input.select();
+        return;
+      }
+      if ($("login-form") !== form) return;
+      sessionStorage.setItem("ota.token", value);
+      location.reload();
+    } catch (e) {
+      note.textContent = "无法连接节点，请检查服务或隧道";
+    } finally { button.disabled = false; }
+  });
 }
 
 function toast(kind, title, text, ms) {
@@ -466,7 +500,7 @@ async function refresh(opts) {
     if (drawerOpen() && S.current) openRun(S.current.run_id, true).catch(function () {});
     if (!opts.silent) toast("ok", "已刷新", "数据同步于 " + fmtTime(new Date().toISOString()));
   } catch (e) {
-    toast("err", "加载失败", e.message);
+    if (!$("login-token")) toast("err", "加载失败", e.message);
     $("health-dot").className = "dot bad";
     $("node-meta").textContent = "连接失败";
   } finally {
@@ -1140,6 +1174,7 @@ async function loadDevices() {
           '</dd><dt>最近有效状态</dt><dd>' + time(r.observed_at) +
           '</dd><dt>来源</dt><dd>' + (r.source === "probe" ? "探测" : r.source === "push" ? "上报" : "—") +
           '</dd><dt>最近探测</dt><dd>' + time(r.last_probe_at) + '</dd><dt>最近上报</dt><dd>' + time(r.last_report_at) +
+          '</dd><dt>设备反馈</dt><dd>' + esc((r.attributes && r.attributes.reason) || r.health || "—") +
           '</dd><dt>探测错误</dt><dd>' + esc(r.probe_error || "—") + '</dd></dl><pre>' +
           esc(JSON.stringify(r.attributes || {}, null, 2)) + '</pre>', '<button class="btn" data-action="close-drawer">关闭</button>');
       };
@@ -1150,16 +1185,22 @@ async function loadDevices() {
 async function probeDevices(rows) {
   if (probingDevices) return;
   probingDevices = true;
-  var ok = 0, busy = 0, failed = 0;
+  var online = 0, offline = 0, busy = 0, ignored = 0, failed = 0;
   document.querySelectorAll("[data-probe],#devices-probe").forEach(function (b) { b.disabled = true; });
   try {
     for (var r of rows) {
       try {
         var res = await api("devices/probe", {instance_id:r.instance_id, device_id:r.device_id, operator:operator()});
-        if (res.result === "busy") busy++; else if (res.result === "ok") ok++; else failed++;
+        if (res.result === "ok" && res.online === true) online++;
+        else if (res.result === "ok" && res.online === false) offline++;
+        else if (res.result === "busy") busy++;
+        else if (res.result === "changed" || res.result === "expired") ignored++;
+        else failed++;
       } catch (e) { failed++; }
     }
-    toast(failed ? "err" : "ok", "设备探测结束", "成功 " + ok + " · 忙碌 " + busy + " · 失败 " + failed);
+    toast(failed ? "err" : (offline || busy || ignored ? "warn" : "ok"), "设备探测结束",
+      "在线 " + online + " · 离线 " + offline + " · 忙碌 " + busy +
+      (ignored ? " · 未采纳 " + ignored : "") + " · 失败 " + failed);
   } finally { probingDevices = false; loadDevices(); }
 }
 
@@ -4751,13 +4792,15 @@ function bind() {
   });
 }
 
-function init() {
+async function init() {
   var saved = localStorage.getItem("ota.theme");
   var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
   setTheme(saved || (prefersLight ? "light" : "dark"));
   var hash = (location.hash || "").replace(/^#\/?/, "");
   var view = PAGES[hash] ? hash : "dash";
   bind();
+  // Ask once before the parallel dashboard requests. A successful login reloads this route.
+  try { await api("health"); } catch (e) { if ($("login-token")) return; }
   go(view, true);
   refresh({ silent: true });
   setInterval(function () {

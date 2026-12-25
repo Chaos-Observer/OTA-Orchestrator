@@ -338,13 +338,16 @@ class OtaHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         try:
-            self._auth()
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(p.query).items()}
             is_api = path == "/api/ota" or path.startswith("/api/ota/")
             if (path == "/api" or path.startswith("/api/")) and not is_api:
                 raise ApiError(404, "API path must use /api/ota")
+            # The bundled HTML, JS and CSS contain no node data. The browser
+            # needs them to collect a Bearer token before its first API call.
+            if is_api or method != "GET":
+                self._auth()
             rel = self._api_path(path) if is_api else ""
             body = self._body(body_limit(rel)) if method == "POST" else {}
             if method == "POST":
@@ -392,13 +395,15 @@ class OtaHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         """HEAD 探测：按 GET 路由但不返回响应体，避免浏览器/监控拿到 501。"""
         try:
-            self._auth()
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
             if path == "/api/ota" or path.startswith("/api/ota/"):
+                self._auth()
                 self._api("GET", self._api_path(path), {}, {})
             elif path.startswith("/api/") or path == "/api":
                 raise ApiError(404, "API path must use /api/ota")
+            elif path not in ("/", "/index.html", "/app.js", "/text.js", "/style.css", "/favicon.ico"):
+                raise ApiError(404, "未找到: " + path)
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
