@@ -4,12 +4,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
 from pathlib import Path
 
 from examples.mock_fleet import devices, generate, rehearse, write_json
 from ota import Executor, create_bundle, import_bundle, inspect_bundle, make_framework
 from ota.rules import load_instance
+from ota.bundle import _check_path, _extract_payload
 
 
 class MigrationTests(unittest.TestCase):
@@ -26,6 +28,25 @@ class MigrationTests(unittest.TestCase):
     def pack(self, offline=True, keep=False):
         return create_bundle("fleet-01", str(self.src), self.package,
                              with_archives=offline, with_members=keep)
+
+    def test_payload_extraction_rejects_links_and_windows_paths(self):
+        archive = self.root / "unsafe.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            link = tarfile.TarInfo("payload/scripts/link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../escape"
+            link.mode = 0o777
+            tar.addfile(link)
+
+        with tempfile.TemporaryDirectory() as destination:
+            with tarfile.open(archive, "r:gz") as tar:
+                with self.assertRaisesRegex(ValueError, "regular files"):
+                    _extract_payload(tar, tar.getnames(), destination)
+            self.assertFalse((Path(destination) / "escape").exists())
+
+        for name in ("payload/../escape", "payload/C:/escape", "payload\\escape"):
+            with self.assertRaises(ValueError):
+                _check_path(name)
 
     def test_scoped_package_and_empty_inventory(self):
         self.pack(False)

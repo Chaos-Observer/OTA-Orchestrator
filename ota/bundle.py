@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from pathlib import PureWindowsPath
 from datetime import datetime, timezone
 from typing import Dict, List
 
@@ -264,9 +265,47 @@ def create_bundle(instance_id: str, config_root: str, output: str,
 
 
 def _check_path(name: str) -> str:
-    if name.startswith("/") or ".." in name.split("/") or "\\" in name:
+    if not isinstance(name, str) or not name:
+        raise ValueError("invalid bundle path")
+    checked = name[:-1] if name.endswith("/") else name
+    if (not checked or checked.startswith("/") or "\\" in checked or ":" in checked
+            or PureWindowsPath(checked).is_absolute()
+            or any(part in ("", ".", "..") for part in checked.split("/"))):
         raise ValueError("包内路径非法: " + name)
     return name
+
+
+def _extract_payload(tar: tarfile.TarFile, names: List[str], destination: str) -> None:
+    """Extract regular payload files with portable, root-confined paths.
+
+    TarFile.extract(filter=...) is unavailable before Python 3.12. Explicit
+    extraction keeps path and link checks on the package's Python 3.9+ range.
+    """
+    root = Path(destination).resolve()
+    for name in names:
+        checked = _check_path(name)
+        if checked != "payload" and not checked.startswith("payload/"):
+            continue
+        member = tar.getmember(name)
+        relative = checked.split("/")[1:] if checked != "payload" else []
+        target = root.joinpath("payload", *relative)
+        if not target.resolve().is_relative_to(root):
+            raise ValueError("archive path escapes destination: " + name)
+        if member.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        if not member.isfile():
+            raise ValueError("archive payload must contain only regular files and directories: " + name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = tar.extractfile(member)
+        if source is None:
+            raise ValueError("unable to read archive file: " + name)
+        with source, target.open("xb") as output:
+            shutil.copyfileobj(source, output, 131072)
+        try:
+            os.chmod(str(target), member.mode & 0o755)
+        except OSError:
+            pass
 
 
 def inspect_bundle(path: str, verify: bool = False) -> dict:
@@ -346,10 +385,7 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
 
     with tempfile.TemporaryDirectory() as tmp:
         with tarfile.open(path, "r:gz") as tar:
-            for name in info["members"]:
-                _check_path(name)
-                if name.startswith("payload/"):
-                    tar.extract(name, path=tmp, filter="data")
+            _extract_payload(tar, info["members"], tmp)
         payload = os.path.join(tmp, "payload")
         src = os.path.join(payload, "config")
         if not os.path.isdir(src):

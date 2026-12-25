@@ -365,9 +365,6 @@ def check_event_labels(b):
 
 def check_cascade_probe(b, base):
     """Exercise the read-only scope form through the real page and API."""
-    # Chrome profile is kept for screenshots. Clear an older recovery handle
-    # so the page does not auto-resume it before this test creates a request.
-    b.js("sessionStorage.removeItem('ota.cascade.probe')")
     b.hash_("ops")
     fields = b.js("""(function(){return ["probe-node-ids","probe-levels","probe-instance-ids",
       "probe-device-ids","probe-timeout"].every(function(id){return !!document.getElementById(id)})})()""")
@@ -381,10 +378,15 @@ def check_cascade_probe(b, base):
       document.getElementById('probe-timeout').value='3';
       document.getElementById('cascade-probe-start').click();""")
     end = time.monotonic() + 12
-    request_id = ""
-    result = None
+    request_id, result = "", None
     while time.monotonic() < end:
-        request_id = request_id or b.js("sessionStorage.getItem('ota.cascade.probe')") or ""
+        if not request_id:
+            request_id = b.js("sessionStorage.getItem('ota.cascade.probe')") or ""
+        if not request_id:
+            text = b.js("document.querySelector('#cascade-probe-result')?.innerText") or ""
+            match = re.search(r"\bprobe-[a-f0-9]{24}\b", text)
+            if match:
+                request_id = match.group(0)
         if request_id:
             try:
                 with urllib.request.urlopen(
@@ -397,17 +399,15 @@ def check_cascade_probe(b, base):
             if result and result.get("status") in ("complete", "partial"):
                 break
         time.sleep(.2)
-    if result and result.get("status") in ("complete", "partial"):
-        b.wait_for("(document.querySelector('#cascade-probe-result')?.innerText||'').includes('browser-check-node')",
-                   limit=5, step=.1)
     rendered = b.js("document.querySelector('#cascade-probe-result')?.innerText") or ""
     check("browser-check-node" in rendered,
           "\u7ea7\u8054\u9875\u9762\u4fdd\u7559\u9009\u5b9a\u7684\u8282\u70b9\u8303\u56f4")
     unmatched = bool(result and "browser-check-node" in (result.get("unmatched_nodes") or []))
     check(bool(result and result.get("status") in ("complete", "partial") and unmatched),
           "\u7ea7\u8054\u9875\u9762\u5448\u73b0\u7a7a\u8303\u56f4\u7684\u7ed3\u675f\u7ed3\u679c",
-          "\u72b6\u6001=%s unmatched=%s" % (
-              result.get("status") if result else "pending", result.get("unmatched_nodes") if result else []))
+          "status=%s request=%r unmatched=%s" % (
+              result.get("status") if result else "pending", request_id,
+              result.get("unmatched_nodes") if result else []))
     check("可达节点" in (b.js("document.querySelector('.cascade-probe')?.innerText") or ""),
           "级联调取表单有范围说明")
 
@@ -794,6 +794,7 @@ def main(argv=None):
         print("[4] 徽标文字与逐页巡检")
         check_badges(b)
         check_page_clean(b)
+        b.js("sessionStorage.removeItem('ota.cascade.probe')")
         b.hash_("ops")
         b.shot("04-ops.png")
         print("[4c] 级联设备范围与逐级探测")
