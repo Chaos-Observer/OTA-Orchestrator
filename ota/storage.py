@@ -154,12 +154,61 @@ class Store:
                 stale INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS cascade_probe_jobs (
-                id TEXT PRIMARY KEY, data TEXT NOT NULL
+                id TEXT PRIMARY KEY, data TEXT NOT NULL,
+                expires REAL NOT NULL DEFAULT 0, upstream TEXT NOT NULL DEFAULT '',
+                dirty INTEGER NOT NULL DEFAULT 0, sent REAL NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS cascade_probe_records (
+                job TEXT NOT NULL, seq INTEGER NOT NULL, node TEXT NOT NULL,
+                instance TEXT NOT NULL, device TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(job,seq), UNIQUE(job,node,instance,device)
+            );
+            CREATE TABLE IF NOT EXISTS cascade_probe_branches (
+                job TEXT NOT NULL, child TEXT NOT NULL, level INTEGER NOT NULL,
+                remaining INTEGER NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(job,child)
+            );
+            CREATE TABLE IF NOT EXISTS cascade_probe_work (
+                job TEXT NOT NULL, instance TEXT NOT NULL, device TEXT NOT NULL,
+                target TEXT NOT NULL, timeout INTEGER NOT NULL, lease REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(job,instance,device)
+            );
+            CREATE INDEX IF NOT EXISTS probe_queue ON cascade_probe_work(job);
+            CREATE TRIGGER IF NOT EXISTS prune_probe_records AFTER DELETE ON cascade_probe_jobs
+            BEGIN
+                DELETE FROM cascade_probe_work WHERE job=OLD.id;
+                DELETE FROM cascade_probe_records WHERE job=OLD.id;
+                DELETE FROM cascade_probe_branches WHERE job=OLD.id;
+            END;
             """)
             self._commit()
             self._migrate_child_views()
             self._migrate_task_lease()
+            self._migrate_probes()
+
+    def _migrate_probes(self) -> None:
+        """Keep old snapshots readable for the retention period, without replaying them."""
+        with self.transaction():
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(cascade_probe_jobs)")}
+            if "expires" not in cols:
+                for column in ("expires REAL NOT NULL DEFAULT 0", "upstream TEXT NOT NULL DEFAULT ''",
+                               "dirty INTEGER NOT NULL DEFAULT 0", "sent REAL NOT NULL DEFAULT 0"):
+                    self.conn.execute("ALTER TABLE cascade_probe_jobs ADD COLUMN " + column)
+                for rid, data in self.conn.execute("SELECT id,data FROM cascade_probe_jobs").fetchall():
+                    try:
+                        expires = float(json.loads(data)["expires"])
+                    except (KeyError, ValueError, TypeError, OverflowError):
+                        expires = 0
+                    self.conn.execute("UPDATE cascade_probe_jobs SET expires=? WHERE id=?", (expires, rid))
+            self.conn.execute("CREATE INDEX IF NOT EXISTS probe_expiry ON cascade_probe_jobs(expires)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS probe_outbox ON cascade_probe_jobs(dirty,sent)")
+            for row in self.conn.execute("SELECT id,data FROM cascade_probe_jobs").fetchall():
+                try:
+                    legacy = "node" not in json.loads(row["data"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    legacy = True
+                if legacy:
+                    self.conn.execute("DELETE FROM cascade_probe_jobs WHERE id=?", (row["id"],))
 
     def _migrate_child_views(self) -> None:
         """Upgrade legacy heartbeats and seed the latest local run per instance once."""

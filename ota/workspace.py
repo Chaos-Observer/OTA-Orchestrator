@@ -171,6 +171,10 @@ class Workspace:
         self.allowed = self.cascade.get("allow_instances", [])
         if not isinstance(self.allowed, list) or not all(isinstance(x, str) and x for x in self.allowed):
             raise ValueError("allow_instances 需要实例 ID 列表")
+        self.probe_allowed = self.cascade.get("allow_probe_instances", self.allowed)
+        if not isinstance(self.probe_allowed, list) or not all(
+                isinstance(x, str) and x for x in self.probe_allowed):
+            raise ValueError("allow_probe_instances 需要实例 ID 列表")
         if type(spec.get("execute", False)) is not bool:
             raise ValueError("execute 必须为布尔值")
 

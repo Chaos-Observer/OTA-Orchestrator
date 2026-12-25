@@ -6,7 +6,7 @@ var S = {
   meta: null, overview: null, instances: [], archives: [], runs: [], audit: null,
   auditRecent: null, auditPageData: null, bundleResult: null,
   plan: null, files: [], cfgFiles: [], scripts: null, rules: null, types: [], bundles: [],
-  manifests: [], ops: null,
+  manifests: [], ops: null, cascadeProbe: {scope: {}, timeout: 30, jobId: "", result: null, polling: false},
   caps: null, catalog: [], current: null, view: "dash", auto: true, busy: false,
   filters: { inst: "", instState: "all", arch: "", run: "", runState: "all", runInstance: "",
              auditType: "", auditActor: "", auditQ: "", code: "" },
@@ -1204,24 +1204,199 @@ async function probeDevices(rows) {
   } finally { probingDevices = false; loadDevices(); }
 }
 
-async function probeCascadeDevices() {
-  if (!writable()) return;
+function probeFormRead() {
+  function value(id) { var input = $(id); return input ? input.value.trim() : ""; }
+  function split(text) { return text ? text.split(/[,，;；\n]+/).map(function (x) {
+    return x.trim();
+  }).filter(Boolean) : []; }
+  var scope = {};
+  var nodeIds = split(value("probe-node-ids"));
+  var levels = split(value("probe-levels")).map(Number);
+  var instanceIds = split(value("probe-instance-ids"));
+  var deviceIds = split(value("probe-device-ids"));
+  if (nodeIds.length) scope.node_ids = nodeIds;
+  if (levels.length) {
+    if (levels.some(function (x) { return !Number.isInteger(x) || x < 1 || x > 256; }))
+      throw new Error("层级需为 1 至 256 的整数");
+    scope.levels = levels;
+  }
+  if (instanceIds.length) scope.instance_ids = instanceIds;
+  if (deviceIds.length) scope.device_ids = deviceIds;
+  var timeout = Number(value("probe-timeout"));
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120)
+    throw new Error("最长等待需为 1 至 120 秒");
+  return {scope: scope, timeout: timeout};
+}
+function probeStatusText(value) {
+  return ({pending:"进行中",complete:"完成",partial:"部分完成",timeout:"已超时",
+    no_match:"无匹配目标",skipped:"未在范围",denied:"策略拒绝",failed:"读取失败"})
+    [String(value || "").toLowerCase()] || String(value || "未知");
+}
+function renderProbeResult() {
+  var host = $("cascade-probe-result"), p = S.cascadeProbe.result;
+  if (!host) return;
+  if (!p) {
+    host.innerHTML = '<p class="sub" role="status">选择范围后开始单次只读调取。后台执行，不创建升级任务。</p>';
+    return;
+  }
+  var sum = p.summary || {};
+  var badgeType = p.status === "complete" ? "ok" :
+    p.status === "pending" ? "warn" : p.status === "partial" || p.status === "timeout" ? "err" : "";
+  var h = '<div class="probe-summary" role="status" aria-live="polite"><div><strong>状态</strong><span class="badge ' +
+    badgeType + '">' + esc(probeStatusText(p.status)) + '</span></div>' +
+    '<div><strong>已完成节点</strong>' + (sum.nodes || (p.tree || []).length) + '</div>' +
+    '<div><strong>设备回报</strong>' + (sum.received || 0) + ' / ' + (sum.expected || 0) + '</div>' +
+    '<div><strong>在线 / 离线</strong>' + (sum.online || 0) + ' / ' + (sum.offline || 0) + '</div>' +
+    '<div><strong>失败 / 忙碌</strong>' + (sum.failed || 0) + ' / ' + (sum.busy || 0) + '</div>' +
+    '<div><strong>拒绝 / 截断</strong>' + (sum.denied || 0) + ' / ' + (sum.truncated || 0) + '</div></div>';
+  h += '<p class="sub">请求 <span class="mono">' + esc(p.request_id || "") + '</span> · 截止 ' +
+    esc(p.expires_at ? fmtTime(new Date(p.expires_at * 1000).toISOString()) : "—") +
+    (p.pending_children && p.pending_children.length ? ' · 等待下级 ' + esc(p.pending_children.join("、")) : "") + '</p>';
+  var all = [];
+  (p.tree || []).forEach(function (node) {
+    h += '<div class="probe-node"><strong>' + esc((node.path || [node.node_id]).join(" → ")) +
+      '</strong><span class="badge ' + (node.status === "complete" ? "ok" :
+      node.status === "pending" || node.status === "timeout" ? "warn" : "err") + '">' +
+      esc(probeStatusText(node.status)) + '</span>' +
+      (node.message ? '<div class="probe-error">' + esc(node.message) + '</div>' : '') + '</div>';
+    (node.devices || []).forEach(function (device) { all.push({node: node, device: device}); });
+  });
+  if (p.pending_nodes && p.pending_nodes.length) {
+    h += '<p class="probe-error">尚未收到节点快照</p><ul class="probe-pending">';
+    p.pending_nodes.forEach(function (x) {
+      h += '<li>' + esc((x.path || [x.node_id]).join(" → ")) + ' · ' +
+        esc(probeStatusText(x.status)) + '</li>';
+    });
+    h += '</ul>';
+  }
+  if (p.unmatched_nodes && p.unmatched_nodes.length)
+    h += '<p class="probe-error">请求中的节点未匹配：' + esc(p.unmatched_nodes.join("、")) + '</p>';
+  if (!all.length) {
+    h += '<div class="table-empty">' + (p.status === "pending" ? "已开始调取，等待节点回报。" :
+      p.status === "timeout" ? "已超时，保留当前收到的节点状态。" : "匹配范围内没有可探测目标。") + '</div>';
+  } else {
+    var shown = all.slice(0, 500);
+    h += '<div class="table-wrap"><table class="probe-table"><thead><tr><th>节点路径</th><th>实例 / 目标</th>' +
+      '<th>探测结果</th><th>在线</th><th>当前版本 → 目标版本</th><th>健康 / 观察时间</th><th>详情</th></tr></thead><tbody>';
+    shown.forEach(function (entry) {
+      var n = entry.node, d = entry.device, r = d.probe || {};
+      var label = r.result === "ok" ? (d.online ? "成功" : "设备离线") :
+        ({busy:"设备忙碌",changed:"配置已变化",expired:"已过期",interrupted:"节点重启中断",failed:"探测失败"}[r.result] || r.result || "无结果");
+      var title = JSON.stringify(d.attributes || {});
+      h += '<tr><td class="mono">' + esc((n.path || [n.node_id]).join(" → ")) + '</td><td><strong>' +
+        esc(d.instance_id || "") + '</strong><div class="faint mono">' + esc(d.device_id || "") + '</div></td>' +
+        '<td><span class="badge ' + (r.result === "ok" ? (d.online ? "ok" : "warn") : "err") +
+        '">' + esc(label) + '</span></td><td>' + (d.online === true ? "在线" : d.online === false ? "离线" : "—") +
+        '</td><td>' + esc(d.current_version || "未知") + ' → ' + esc(d.target_version || "—") +
+        (d.version_matches == null ? "" : (d.version_matches ? " · 一致" : " · 不一致")) + '</td><td>' +
+        esc(d.health || "—") + (d.observed_at ? '<div class="faint">' +
+        esc(fmtTime(new Date(d.observed_at * 1000).toISOString())) + '</div>' : "") +
+        '</td><td>' + (r.error ? '<span class="probe-error">' + esc(r.error) + '</span>' : "") +
+        (d.truncated ? '<span class="probe-error">结果已截断</span>' : "") +
+        (title && title !== "{}" ? '<span class="faint" title="' + esc(title) + '">属性 ⓘ</span>' : "") +
+        '</td></tr>';
+    });
+    h += '</tbody></table></div>';
+    if (all.length > shown.length)
+      h += '<p class="sub">显示前 ' + shown.length + ' 台，共 ' + all.length + ' 台。摘要包括全部回报。</p>';
+  }
+  host.innerHTML = h;
+}
+async function probeCascadeDevices(resumeId) {
+  var p = S.cascadeProbe;
+  if (p.polling || (!resumeId && !writable())) return;
+  p.polling = true;
+  var button = $("cascade-probe-start");
+  if (button) button.disabled = true;
   try {
-    toast("info", "级联设备探测已发起", "正在逐级等待下级节点回传");
-    var job = await api("cascade/devices/probe", {scope: "all", timeout_sec: 30, operator: operator()});
-    var current = job;
-    while (current.status === "pending") {
-      await new Promise(function (resolve) { setTimeout(resolve, 1000); });
-      current = await api("cascade/devices/probe?request_id=" + encodeURIComponent(job.request_id));
+    var job;
+    if (resumeId) {
+      job = {request_id: resumeId};
+      p.jobId = resumeId;
+    } else {
+      p.jobId = "";
+      var form = probeFormRead();
+      p.scope = form.scope;
+      p.timeout = form.timeout;
+      job = await api("cascade/devices/probe",
+        {scope: form.scope, timeout_sec: form.timeout, operator: operator()});
+      p.jobId = job.request_id;
+      sessionStorage.setItem("ota.cascade.probe", job.request_id);
     }
-    var nodes = current.tree || [];
-    var devices = nodes.reduce(function (n, node) { return n + (node.devices || []).length; }, 0);
-    var online = nodes.reduce(function (n, node) { return n + (node.devices || []).filter(function (x) { return x.online === true; }).length; }, 0);
-    toast(current.status === "complete" ? "ok" : "warn", current.status === "complete" ? "级联设备探测完成" : "级联设备探测超时",
-      "节点 " + nodes.length + " · 设备 " + devices + " · 在线 " + online +
-      (current.pending_children && current.pending_children.length ? " · 待回传 " + current.pending_children.join(", ") : ""));
+    var current = job, delay = 500, failures = 0, timeoutSeenAt = 0, keepForRecovery = false;
+    for (;;) {
+      if (current.status) { p.result = current; renderProbeResult(); }
+      if (current.status === "complete" || current.status === "partial") break;
+      if (current.status === "timeout") {
+        if (!timeoutSeenAt) timeoutSeenAt = Date.now();
+        if (Date.now() - timeoutSeenAt >= 15000) { keepForRecovery = true; break; }
+      } else if (current.status && current.status !== "pending") break;
+      await new Promise(function (resolve) { setTimeout(resolve, delay); });
+      delay = Math.min(2000, Math.round(delay * 1.5));
+      try {
+        current = await api("cascade/devices/probe?request_id=" + encodeURIComponent(job.request_id));
+        failures = 0;
+      } catch (e) {
+        failures += 1;
+        if (failures >= 3) throw e;
+      }
+    }
+    if (!keepForRecovery) sessionStorage.removeItem("ota.cascade.probe");
+    toast(current.status === "complete" ? "ok" : "warn",
+      current.status === "complete" ? "\u7ea7\u8054\u8bbe\u5907\u8c03\u53d6\u5b8c\u6210" :
+      current.status === "partial" ? "\u7ea7\u8054\u8bbe\u5907\u8c03\u53d6\u90e8\u5206\u5b8c\u6210" :
+      keepForRecovery ? "\u63a2\u6d4b\u8d85\u65f6\uff0c\u4efb\u52a1\u4ecd\u53ef\u6062\u590d\u67e5\u770b" : "\u7ea7\u8054\u8bbe\u5907\u8c03\u53d6\u7ed3\u675f",
+      (current.summary && current.summary.received || 0) + " \u53f0\u8bbe\u5907\u5df2\u8fd4\u56de\uff0c\u660e\u7ec6\u89c1\u4e0b\u65b9");
     await refresh({silent: true});
-  } catch (e) { toast("err", "级联设备探测失败", e.message); }
+  } catch (e) {
+    if (p.jobId) {
+      sessionStorage.setItem("ota.cascade.probe", p.jobId);
+      toast("warn", "调取任务保留，可稍后恢复查看", e.message);
+    } else toast("err", "级联设备调取失败", e.message);
+  } finally {
+    p.polling = false;
+    var btn = $("cascade-probe-start");
+    if (btn) btn.disabled = !writable();
+  }
+}
+function probeInput(id, label, hint, value) {
+  return '<div class="field"><label for="' + id + '">' + esc(label) + '</label><input class="input" id="' + id +
+    '" value="' + esc(value) + '" placeholder="' + esc(hint) + '"' + (!writable() ? " disabled" : "") +
+    '><div class="hint">' + esc(hint) + '</div></div>';
+}
+function renderCascadeProbe() {
+  var p = S.cascadeProbe, text = function (items) { return (items || []).join(", "); };
+  if ($("probe-node-ids")) {
+    p.form = {
+      nodes: $("probe-node-ids").value, levels: $("probe-levels").value,
+      instances: $("probe-instance-ids").value, devices: $("probe-device-ids").value,
+      timeout: $("probe-timeout").value
+    };
+  }
+  p.form = p.form || {};
+  return '<section class="card cascade-probe"><div class="card-head"><div><h2>级联设备即时调取</h2>' +
+    '<p class="sub">通过现有级联通道逐级收集可达节点的只读探测结果。筛选条件可以组合。</p></div>' +
+    '<button class="btn btn-primary" id="cascade-probe-start"' + (writable() && !p.polling ? "" : " disabled") +
+    '>' + (p.polling ? "调取进行中…" : "开始调取") + '</button></div><div class="card-body"><div class="probe-scope">' +
+    probeInput("probe-node-ids", "节点 ID", "留空表示全部可达节点",
+      p.form.nodes != null ? p.form.nodes : text(p.scope.node_ids)) +
+    probeInput("probe-levels", "层级", "例如 1, 2, 3",
+      p.form.levels != null ? p.form.levels : text(p.scope.levels)) +
+    probeInput("probe-instance-ids", "实例 ID", "留空表示授权范围内全部",
+      p.form.instances != null ? p.form.instances : text(p.scope.instance_ids)) +
+    probeInput("probe-device-ids", "设备 ID", "留空表示匹配实例内全部",
+      p.form.devices != null ? p.form.devices : text(p.scope.device_ids)) +
+    '<div class="field"><label for="probe-timeout">最长等待（秒）</label><input class="input" id="probe-timeout" type="number" min="1" max="120" value="' +
+    esc(p.form.timeout || p.timeout || 30) + '"' + (!writable() ? " disabled" : "") + '></div></div>' +
+    '<div id="cascade-probe-result" class="probe-output"></div></div></section>';
+}
+function bindCascadeProbe() {
+  var button = $("cascade-probe-start");
+  if (!button) return;
+  button.addEventListener("click", function () { probeCascadeDevices(); });
+  renderProbeResult();
+  var saved = sessionStorage.getItem("ota.cascade.probe");
+  if (saved && !S.cascadeProbe.polling) probeCascadeDevices(saved);
 }
 
 function renderInstances() {
@@ -3842,11 +4017,11 @@ function renderOps() {
         Object.keys(kids).length ? Object.keys(kids).length + " 个子节点在上报"
           : "还没有下级上报，单机部署时正常", "server", "text") +
     "</div>";
+  h += renderCascadeProbe();
   h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>实例锁</h2>' +
     '<div class="card-actions"><button class="btn btn-sm" data-action="tick"' + (writable() ? "" : " disabled") +
     ">超时扫描</button><button class=\"btn btn-sm\" data-action=\"cascade\"" + (writable() && S.meta.level > 1 ? "" : " disabled") +
-    ">级联上报</button><button class=\"btn btn-sm\" data-action=\"cascade-probe\"" + (writable() ? "" : " disabled") +
-    ">级联探测</button></div></div><div class=\"card-body tight\">";
+    ">级联上报</button></div></div><div class=\"card-body tight\">";
   var lockRows = Object.keys(locks);
   if (!lockRows.length) {
     h += '<div class="table-empty">无实例</div>';
@@ -4015,6 +4190,7 @@ function renderOps() {
   }
   h += "</div></div></div>";
   $("v-ops").innerHTML = h;
+  bindCascadeProbe();
   if ($("cp-route")) campaignChoices();
 }
 

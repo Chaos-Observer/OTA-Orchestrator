@@ -1,50 +1,34 @@
-"""One-shot, read-only device probes propagated through the cascade sync link.
+"""Durable, asynchronous read-only device probes over the cascade sync link.
 
-The probe is deliberately a small protocol layered on top of ``/v1/sync``.
-The root creates a durable request, every node probes only its own inventory,
-and the child returns one immutable subtree to its parent. No OTA run is
-created and no update entrypoint is executed by this module.
+The worker runs in the optional Web/runtime process. Node declarations and
+individual target observations are append-only rows so partial branches and
+small result chunks remain useful when a slower branch times out.
 """
 from __future__ import annotations
 
 import json
-import math
+import logging
 import secrets
+import threading
 from typing import Any, Dict, List
 
-from .monitoring import inventory, probe
+from .probe_records import (
+    MAX_CHILDREN_PER_NODE, MAX_DEVICES_PER_NODE, MAX_LEVEL, MAX_RECORD_BYTES,
+    RETENTION, append, complete as finished, load as load_job, matches, public,
+    save, selected, valid_id,
+)
 from .workspace import ID
 
 
 MAX_REQUESTS = 16
-MAX_TREE_NODES = 2000
-MAX_DEVICES_PER_NODE = 10000
-MAX_TOTAL_DEVICES = 20000
 DEFAULT_TIMEOUT = 20
 MAX_TIMEOUT = 120
-MAX_LEVEL = 256
-
-
-def _load(fw, request_id: str):
-    row = fw.store.conn.execute(
-        "SELECT data FROM cascade_probe_jobs WHERE id=?", (request_id,)
-    ).fetchone()
-    return json.loads(row[0]) if row else None
-
-
-def _save(fw, job: Dict[str, Any]) -> None:
-    fw.store.conn.execute(
-        "INSERT OR REPLACE INTO cascade_probe_jobs(id,data) VALUES(?,?)",
-        (job["id"], json.dumps(job, ensure_ascii=False, allow_nan=False)),
-    )
-
-
-def _valid_request_id(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and value.startswith("probe-")
-        and ID.fullmatch(value) is not None
-    )
+RESULT_BATCH = 128
+RESULT_BATCH_BYTES = 384 * 1024
+MAX_SCOPE_BYTES = 64 * 1024
+MAX_REQUEST_BYTES = 512 * 1024
+MAX_PROBE_WORKERS = 16
+MAX_DEVICE_ATTRIBUTES_BYTES = 1024
 
 
 def _scope(value: Any) -> Dict[str, List[Any]]:
@@ -55,413 +39,636 @@ def _scope(value: Any) -> Dict[str, List[Any]]:
     unknown = set(value) - {"node_ids", "levels", "instance_ids", "device_ids"}
     if unknown:
         raise ValueError("unknown probe scope: " + ", ".join(sorted(unknown)))
-
-    out: Dict[str, List[Any]] = {}
+    out = {}
     for key in ("node_ids", "instance_ids", "device_ids"):
         if key not in value:
             continue
         rows = value[key]
-        if (
-            not isinstance(rows, list)
-            or len(rows) > MAX_TREE_NODES
-            or not all(isinstance(item, str) and ID.fullmatch(item) for item in rows)
-        ):
+        if (not isinstance(rows, list) or len(rows) > MAX_DEVICES_PER_NODE
+                or not all(valid_id(item) for item in rows)):
             raise ValueError(key + " must be a list of safe identifiers")
         out[key] = sorted(set(rows))
-
     if "levels" in value:
         rows = value["levels"]
-        if (
-            not isinstance(rows, list)
-            or not rows
-            or not all(type(item) is int and 1 <= item <= MAX_LEVEL for item in rows)
-        ):
+        if (not isinstance(rows, list) or not rows
+                or not all(type(item) is int and 1 <= item <= MAX_LEVEL for item in rows)):
             raise ValueError("levels must be a non-empty list of integers")
         out["levels"] = sorted(set(rows))
+    if len(json.dumps(out, ensure_ascii=False).encode("utf8")) > MAX_SCOPE_BYTES:
+        raise ValueError("probe scope exceeds the request-size limit")
     return out
 
 
-def _local_allowed(job: Dict[str, Any], fw) -> bool:
-    scope = job["scope"]
-    return not scope.get("node_ids") or fw.node_id in scope["node_ids"]
-
-
-def _device_allowed(job: Dict[str, Any], row: Dict[str, Any]) -> bool:
-    scope = job["scope"]
-    return (
-        (not scope.get("instance_ids") or row["instance_id"] in scope["instance_ids"])
-        and (not scope.get("device_ids") or row["device_id"] in scope["device_ids"])
-    )
-
-
-def _validate_timestamp(value: Any, now: float, allow_expired: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+def _validate_timestamp(value: Any, now: float, *, allow_expired=False):
+    if type(value) not in (int, float) or not math_isfinite(value):
         raise ValueError("probe expiry must be a finite timestamp")
-    # A request is allowed to arrive after a network delay, but an unbounded
-    # expiry would leave durable jobs in the database forever.
-    if value <= now and not allow_expired:
+    if value <= now - RETENTION or value > now + MAX_TIMEOUT + 5:
         raise ValueError("probe expiry is outside the allowed window")
-    if value > now + MAX_TIMEOUT + 5:
+    if value <= now and not allow_expired:
         raise ValueError("probe expiry is outside the allowed window")
     return float(value)
 
 
-def _prune(fw, now: float) -> None:
-    """Bound the durable one-shot table without touching active requests."""
-    cutoff = now - 3600
+def math_isfinite(value):
+    return value == value and abs(value) != float("inf")
+
+
+def _streams(fw, direction):
+    ws = fw.workspace
+    if not ws:
+        return []
+    explicit = getattr(ws, "streams_configured", False)
+    mode = getattr(ws, "stream_mode", "downstream" if ws.children else "disabled")
+    if explicit and mode not in (("downstream", "bidirectional") if direction == "down"
+                                  else ("upstream", "bidirectional")):
+        return []
+    upstream = getattr(ws, "upstream", None)
+    return list(ws.children) if direction == "down" else ([upstream["id"]]
+           if upstream else [])
+
+
+def _children_for(fw, scope):
+    children = _streams(fw, "down")
+    max_level = max(scope.get("levels", [MAX_LEVEL]))
+    eligible = [(node, int(fw.workspace.children[node]["level"])) for node in children
+                if fw.workspace.children[node]["level"] <= max_level]
+    eligible.sort()
+    truncated = len(eligible) > MAX_CHILDREN_PER_NODE
+    return dict(eligible[:MAX_CHILDREN_PER_NODE]), truncated
+
+
+def _new(fw, rid, root, scope, expires, parent, fallback="", parent_path=None):
+    children, children_truncated = _children_for(fw, scope)
+    upstream = _streams(fw, "up")
+    if parent not in upstream and parent:
+        raise ValueError("probe request was not received from the configured upstream")
+    path = list(parent_path) + [fw.node_id] if parent_path is not None else [fw.node_id]
+    return dict(id=rid, root_node=root, node=fw.node_id, level=fw.level, scope=scope, path=path,
+                created_at=fw.clock(), expires=expires, parent_node=parent,
+                children={k: dict(level=v, remaining=1, seq=0) for k, v in children.items()},
+                pending=0, nodes=0, devices=0, revision=0, acked=0, bytes=0,
+                fallback=fallback, local_declared=False, children_truncated=children_truncated)
+
+
+def _rows(fw, job, all_rows):
+    can_visit = matches(job["scope"], fw.node_id, fw.level)
+    allowed = getattr(fw.workspace, "probe_allowed", None) if fw.workspace else None
+    allowed = set(allowed or []) if fw.workspace and job["parent_node"] else None
+    all_rows = all_rows if can_visit else []
+    requested_instances = job["scope"].get("instance_ids") or sorted(
+        {row["instance_id"] for row in all_rows})
+    restricted_instances = ([iid for iid in requested_instances if iid not in allowed]
+                            if allowed is not None else [])
+    restricted = bool(restricted_instances)
+    rows = [row for row in all_rows
+            if row.get("enabled") and row.get("can_probe")
+            and (allowed is None or row["instance_id"] in allowed)
+            and selected(job["scope"], row["instance_id"], row["device_id"])]
+    rows = [row for row in rows if fw.store.load_instance(row["instance_id"])]
+    capped = len(rows) > MAX_DEVICES_PER_NODE
+    rows = rows[:MAX_DEVICES_PER_NODE]
+    root = dict(node_id=fw.node_id, level=fw.level, path=job["path"],
+                expected=len(rows), children={k: v["level"] for k, v in job["children"].items()},
+                status=("selected" if rows else "denied" if restricted else
+                        "no_match" if can_visit else "skipped"),
+                message=("远端策略未开放 " + str(len(restricted_instances)) + " 个请求实例"
+                         if restricted else ""),
+                restricted=restricted, truncated=bool(capped or job.get("children_truncated")))
+    job["pending"] = len(rows)
+    for row in rows:
+        iid, did = row["instance_id"], row["device_id"]
+        inst = fw.store.load_instance(iid)
+        if not inst:
+            continue
+        fw.store.conn.execute(
+            "INSERT OR IGNORE INTO cascade_probe_work(job,instance,device,target,timeout,lease) "
+            "VALUES(?,?,?,?,?,0)",
+            (job["id"], iid, did, inst.target_version_ptr.version,
+             int(inst.monitoring.get("timeout_sec", 5))))
+    append(fw, job, root)
+    job["local_declared"] = True
+    save(fw, job)
+
+
+def _device_row(iid, did, outcome, target):
+    if not isinstance(outcome, dict):
+        outcome = dict(device_id=did, result="failed", error="probe returned an invalid result")
+    outcome = dict(outcome)
+    result = outcome.get("result", "failed")
+    error = str(outcome.get("error", ""))[:240]
+    sample = outcome.get("sample") if result == "ok" and isinstance(outcome.get("sample"), dict) else None
+    if result == "ok" and (not sample or type(sample.get("online")) is not bool):
+        result, error, sample = "failed", "probe returned no valid device sample", None
+    device = dict(
+        instance_id=iid,
+        device_id=did,
+        probe=dict(device_id=did, result=result, error=error),
+        online=sample.get("online") if sample else None,
+        current_version=(str(sample.get("current_version", ""))[:512] if sample else ""),
+        target_version=(str(sample.get("target_version", target))[:512] if sample else str(target)[:512]),
+        version_matches=sample.get("version_matches") if sample else None,
+        observed_at=sample.get("observed_at") if sample else None,
+        attributes=sample.get("attributes", {}) if sample else {},
+        health=str(sample.get("health", ""))[:128] if sample else "",
+        truncated=False,
+    )
+    record = dict(node_id="", device=device)
+    try:
+        attributes_size = len(json.dumps(device["attributes"], allow_nan=False).encode("utf8"))
+    except (TypeError, ValueError, RecursionError):
+        attributes_size = MAX_DEVICE_ATTRIBUTES_BYTES + 1
+    if attributes_size > MAX_DEVICE_ATTRIBUTES_BYTES:
+        device["attributes"] = {}
+        device["truncated"] = True
+        device["probe"]["error"] = (error or "device attributes were truncated")[:120]
+    _fit_device_record(record)
+    return record["device"]
+
+
+def _fit_device_record(record):
+    """Bound hostile or oversized observation fields before persistence or relay."""
+    device = record.get("device") if isinstance(record, dict) else None
+    if not isinstance(device, dict):
+        return record
+    device["attributes"] = device.get("attributes") if isinstance(device.get("attributes"), dict) else {}
+    for key, limit in (("current_version", 512), ("target_version", 512), ("health", 128)):
+        if isinstance(device.get(key), str):
+            device[key] = device[key][:limit]
+    probe = device.get("probe")
+    if isinstance(probe, dict) and isinstance(probe.get("error"), str):
+        probe["error"] = probe["error"][:240]
+    try:
+        attributes_size = len(json.dumps(device["attributes"], allow_nan=False).encode("utf8"))
+        record_size = len(json.dumps(record, allow_nan=False).encode("utf8"))
+        too_large = attributes_size > MAX_DEVICE_ATTRIBUTES_BYTES or record_size > MAX_RECORD_BYTES
+    except (TypeError, ValueError, RecursionError):
+        too_large = True
+    if too_large:
+        device["attributes"] = {}
+        device["current_version"] = str(device.get("current_version") or "")[:256]
+        device["target_version"] = str(device.get("target_version") or "")[:256]
+        device["health"] = str(device.get("health") or "")[:128]
+        device["truncated"] = True
+        probe = device.get("probe")
+        if isinstance(probe, dict):
+            probe["error"] = str(probe.get("error") or "device observation was truncated")[:120]
+    try:
+        if len(json.dumps(record, allow_nan=False).encode("utf8")) > MAX_RECORD_BYTES:
+            raise ValueError("probe device record exceeds its byte limit after truncation")
+    except (TypeError, RecursionError) as exc:
+        raise ValueError("probe device record is not JSON serializable") from exc
+    return record
+
+
+def _recover(fw):
+    now = fw.clock()
     with fw.store.transaction():
         rows = fw.store.conn.execute(
-            "SELECT id,data FROM cascade_probe_jobs"
-        ).fetchall()
-        expired = []
+            "SELECT job,instance,device,target FROM cascade_probe_work WHERE lease>0 AND lease<=?",
+            (now,)).fetchall()
         for row in rows:
-            try:
-                expires = json.loads(row[1]).get("expires", 0)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                expires = 0
-            if isinstance(expires, (int, float)) and expires < cutoff:
-                expired.append(row[0])
-        if expired:
-            fw.store.conn.executemany(
-                "DELETE FROM cascade_probe_jobs WHERE id=?", ((item,) for item in expired)
-            )
-
-
-def _validate_device(device: Any) -> None:
-    if not isinstance(device, dict):
-        raise ValueError("probe device entry must be an object")
-    for key in ("instance_id", "device_id"):
-        if not isinstance(device.get(key), str) or not ID.fullmatch(device[key]):
-            raise ValueError("probe device identity is invalid")
-    if "online" in device and device["online"] is not None and type(device["online"]) is not bool:
-        raise ValueError("probe device online must be boolean or null")
-    if "attributes" in device and not isinstance(device["attributes"], dict):
-        raise ValueError("probe device attributes must be an object")
-
-
-def _validate_tree(tree: Any) -> None:
-    if not isinstance(tree, list) or len(tree) > MAX_TREE_NODES:
-        raise ValueError("probe tree exceeds the node limit")
-    seen = set()
-    total_devices = 0
-    for node in tree:
-        if not isinstance(node, dict):
-            raise ValueError("probe tree node must be an object")
-        node_id = node.get("node_id")
-        level = node.get("level")
-        devices = node.get("devices")
-        path = node.get("path")
-        if (
-            not isinstance(node_id, str)
-            or ID.fullmatch(node_id) is None
-            or type(level) is not int
-            or not 1 <= level <= MAX_LEVEL
-            or not isinstance(devices, list)
-            or len(devices) > MAX_DEVICES_PER_NODE
-            or node_id in seen
-            or not isinstance(path, list)
-            or not 1 <= len(path) <= MAX_LEVEL
-            or not all(isinstance(item, str) and ID.fullmatch(item) for item in path)
-            or len(set(path)) != len(path)
-            or path[-1] != node_id
-        ):
-            raise ValueError("probe tree node identity, path or shape is invalid")
-        seen.add(node_id)
-        total_devices += len(devices)
-        if total_devices > MAX_TOTAL_DEVICES:
-            raise ValueError("probe tree exceeds the device limit")
-        for device in devices:
-            _validate_device(device)
-
-
-def _probe_local(fw, job: Dict[str, Any], fallback: str, actor: str) -> Dict[str, Any]:
-    devices = []
-    if _local_allowed(job, fw) and (
-        not job["scope"].get("levels") or fw.level in job["scope"]["levels"]
-    ):
-        rows = inventory(fw)
-        for row in rows:
-            if (
-                not row.get("enabled")
-                or not row.get("can_probe")
-                or not _device_allowed(job, row)
-            ):
+            job = load_job(fw, row["job"])
+            if not job:
                 continue
-            if len(devices) >= MAX_DEVICES_PER_NODE:
-                raise ValueError("local inventory exceeds the device limit")
-            iid, did = row["instance_id"], row["device_id"]
+            outcome = dict(device_id=row["device"], result="interrupted",
+                           error="节点在设备调取期间重启，原探测未重放")
+            append(fw, job, dict(node_id=fw.node_id,
+                   device=_device_row(row["instance"], row["device"], outcome, row["target"])))
+            job["pending"] = max(0, job["pending"] - 1)
+            save(fw, job)
+            fw.store.conn.execute(
+                "DELETE FROM cascade_probe_work WHERE job=? AND instance=? AND device=?",
+                (row["job"], row["instance"], row["device"]))
+
+
+def _expire_queued_work(fw, job):
+    """Close the local branch at its deadline while preserving in-flight work."""
+    decl = fw.store.conn.execute(
+        "SELECT 1 FROM cascade_probe_records WHERE job=? AND node=? AND instance='' AND device=''",
+        (job["id"], fw.node_id)).fetchone()
+    if not decl:
+        fw.store.conn.execute("DELETE FROM cascade_probe_work WHERE job=? AND lease=0", (job["id"],))
+        append(fw, job, dict(
+            node_id=fw.node_id, level=fw.level, path=job["path"], expected=0,
+            children={k: v["level"] for k, v in job["children"].items()},
+            status="failed", message="probe deadline elapsed before local inventory completed",
+            restricted=False, truncated=bool(job.get("children_truncated"))))
+        job["local_declared"] = True
+        job["pending"] = 0
+        save(fw, job)
+        return True
+
+    work = fw.store.conn.execute(
+        "SELECT instance,device,target FROM cascade_probe_work "
+        "WHERE job=? AND lease=0 ORDER BY instance,device LIMIT 1", (job["id"],)).fetchone()
+    if not work:
+        return False
+    outcome = dict(device_id=work["device"], result="expired",
+                   error="probe deadline elapsed before device work started")
+    append(fw, job, dict(node_id=fw.node_id,
+           device=_device_row(work["instance"], work["device"], outcome, work["target"])))
+    job["pending"] = max(0, job["pending"] - 1)
+    save(fw, job)
+    fw.store.conn.execute(
+        "DELETE FROM cascade_probe_work WHERE job=? AND instance=? AND device=? AND lease=0",
+        (job["id"], work["instance"], work["device"]))
+    return True
+
+
+class _Worker:
+    def __init__(self, fw):
+        self.fw = fw
+        self.stop = threading.Event()
+        self.threads = [threading.Thread(target=self._loop, daemon=True,
+                                         name="ota-cascade-probes-%d" % n)
+                        for n in range(MAX_PROBE_WORKERS)]
+        self.thread = self.threads[0]
+        _recover(fw)
+        for thread in self.threads:
+            thread.start()
+
+    @property
+    def alive(self):
+        return any(thread.is_alive() for thread in self.threads)
+
+    def close(self):
+        self.stop.set()
+        for thread in self.threads:
+            if thread is not threading.current_thread():
+                thread.join()
+
+    def _loop(self):
+        while not self.stop.is_set():
+            did_work = False
+            now = self.fw.clock()
+            with self.fw.store.transaction(read_only=True):
+                rows = self.fw.store.conn.execute(
+                    "SELECT id,data,expires FROM cascade_probe_jobs WHERE expires>? ORDER BY rowid LIMIT 512",
+                    (now - RETENTION,)).fetchall()
+                ids = []
+                for row in rows:
+                    try:
+                        job_data = json.loads(row["data"])
+                    except (TypeError, ValueError):
+                        continue
+                    if job_data.get("pending", 0) or not job_data.get("local_declared"):
+                        ids.append(row["id"])
+            for rid in ids:
+                if self.stop.is_set():
+                    return
+                try:
+                    if self._one(rid):
+                        did_work = True
+                except Exception:
+                    logging.getLogger(__name__).exception("cascade probe worker iteration failed")
+            if not did_work:
+                self.stop.wait(0.1)
+                if not self.stop.is_set():
+                    try:
+                        _recover(self.fw)
+                    except Exception:
+                        logging.getLogger(__name__).exception("cascade probe recovery failed")
+
+    def _one(self, rid):
+        fw = self.fw
+        now = fw.clock()
+        with fw.store.transaction():
+            job = load_job(fw, rid)
+            if not job:
+                return False
+            if job["expires"] <= now:
+                return _expire_queued_work(fw, job)
+            decl = fw.store.conn.execute(
+                "SELECT 1 FROM cascade_probe_records WHERE job=? AND node=? AND instance='' AND device=''",
+                (rid, fw.node_id)).fetchone()
+            needs_declaration = not decl
+            work = None
+            if not needs_declaration:
+                candidates = fw.store.conn.execute(
+                    "SELECT instance,MIN(device) AS device FROM cascade_probe_work "
+                    "WHERE job=? AND lease=0 GROUP BY instance ORDER BY instance LIMIT 64", (rid,)).fetchall()
+                for candidate in candidates:
+                    inst = fw.store.load_instance(candidate["instance"])
+                    if inst:
+                        try:
+                            from .monitoring import policy
+                            concurrency = policy(inst)["concurrency"]
+                        except (TypeError, ValueError):
+                            concurrency = 1
+                    else:
+                        concurrency = 1
+                    active = fw.store.conn.execute(
+                        "SELECT COUNT(*) FROM cascade_probe_work WHERE instance=? AND lease>?",
+                        (candidate["instance"], now)).fetchone()[0]
+                    if active >= concurrency:
+                        continue
+                    work = fw.store.conn.execute(
+                        "SELECT * FROM cascade_probe_work WHERE job=? AND instance=? AND lease=0 "
+                        "ORDER BY device LIMIT 1", (rid, candidate["instance"])).fetchone()
+                    if work:
+                        break
+                if work:
+                    timeout = min(int(work["timeout"]), max(1, int(job["expires"] - now)))
+                    fw.store.conn.execute(
+                        "UPDATE cascade_probe_work SET lease=? WHERE job=? AND instance=? AND device=? AND lease=0",
+                        (now + timeout + 30, rid, work["instance"], work["device"]))
+
+        if needs_declaration:
+            # Inventory can read a large configured device set. Keep it outside
+            # the outer write transaction so cascade sync can proceed.
             try:
-                outcome = probe(fw, iid, did, fallback, actor=actor)
-            except Exception as exc:  # a single target must not abort the snapshot
-                outcome = {"device_id": did, "result": "failed", "error": str(exc)[:240]}
-            latest = next(
-                (item for item in inventory(fw, iid) if item["device_id"] == did), row
-            )
-            devices.append(
-                {
-                    "instance_id": iid,
-                    "device_id": did,
-                    "probe": outcome,
-                    "online": latest.get("online"),
-                    "current_version": latest.get("current_version"),
-                    "target_version": latest.get("target_version"),
-                    "version_matches": latest.get("version_matches"),
-                    "attributes": latest.get("attributes", {}),
-                    "health": latest.get("health", ""),
-                }
-            )
-    result = {"node_id": fw.node_id, "level": fw.level, "devices": devices,
-              "path": [fw.node_id]}
-    _validate_tree([result])
-    return result
+                from .monitoring import inventory
+                all_rows = inventory(fw)
+            except Exception as exc:
+                with fw.store.transaction():
+                    latest = load_job(fw, rid)
+                    if not latest or fw.store.conn.execute(
+                            "SELECT 1 FROM cascade_probe_records WHERE job=? AND node=? "
+                            "AND instance='' AND device=''", (rid, fw.node_id)).fetchone():
+                        return True
+                    if latest["expires"] <= fw.clock():
+                        return _expire_queued_work(fw, latest)
+                    append(fw, latest, dict(
+                        node_id=fw.node_id, level=fw.level, path=latest["path"], expected=0,
+                        children={k: v["level"] for k, v in latest["children"].items()},
+                        status="failed", message=(str(exc) or type(exc).__name__)[:300],
+                        restricted=False, truncated=bool(latest.get("children_truncated"))))
+                    latest["local_declared"] = True
+                    save(fw, latest)
+                return True
+            with fw.store.transaction():
+                latest = load_job(fw, rid)
+                if not latest or fw.store.conn.execute(
+                        "SELECT 1 FROM cascade_probe_records WHERE job=? AND node=? "
+                        "AND instance='' AND device=''", (rid, fw.node_id)).fetchone():
+                    return True
+                if latest["expires"] <= fw.clock():
+                    return _expire_queued_work(fw, latest)
+                _rows(fw, latest, all_rows)
+            return True
+
+        if not work:
+            return False
+        iid, did = work["instance"], work["device"]
+        try:
+            from .monitoring import probe
+            outcome = probe(fw, iid, did, job.get("fallback", ""),
+                            actor="cascade", deadline=job["expires"], snapshot=True)
+            target = work["target"]
+        except Exception as exc:
+            outcome = dict(device_id=did, result="failed", error=(str(exc) or type(exc).__name__)[:240])
+            target = work["target"]
+        with fw.store.transaction():
+            latest = load_job(fw, rid)
+            exists = fw.store.conn.execute(
+                "SELECT 1 FROM cascade_probe_work WHERE job=? AND instance=? AND device=? AND lease>0",
+                (rid, iid, did)).fetchone()
+            if not latest or not exists:
+                return True
+            append(fw, latest, dict(node_id=fw.node_id,
+                   device=_device_row(iid, did, outcome, target)))
+            latest["pending"] = max(0, latest["pending"] - 1)
+            save(fw, latest)
+            fw.store.conn.execute(
+                "DELETE FROM cascade_probe_work WHERE job=? AND instance=? AND device=?",
+                (rid, iid, did))
+        return True
 
 
-def _complete(job: Dict[str, Any]) -> bool:
-    return bool(job.get("local_done")) and all(
-        value is not None for value in job.get("children", {}).values()
-    )
+def _wake(fw):
+    with fw._probe_lock:
+        if fw._probe_closed:
+            raise RuntimeError("framework is closing")
+        if fw._probe_worker is None or not fw._probe_worker.alive:
+            fw._probe_worker = _Worker(fw)
 
 
-def _aggregate(job: Dict[str, Any]) -> List[Dict[str, Any]]:
-    tree: List[Dict[str, Any]] = []
-    local = job.get("local") or {}
-    if local:
-        root = local["node_id"]
-        current = dict(local)
-        current["path"] = [root]
-        tree.append(current)
-        for child in job.get("children", {}).values():
-            if not child:
-                continue
-            child_root = child.get("node_id")
-            if not isinstance(child_root, str) or ID.fullmatch(child_root) is None:
-                raise ValueError("probe child subtree identity is invalid")
-            for item in child.get("tree", []):
-                node = dict(item)
-                node_path = item.get("path") or [item["node_id"]]
-                # Older nodes emitted a one-element path for every node. Add
-                # the direct child identity in that case while preserving a
-                # complete path produced by upgraded descendants.
-                prefix = [] if node_path[0] == child_root else [child_root]
-                node["path"] = [root, *prefix, *node_path]
-                tree.append(node)
-    if len(tree) > MAX_TREE_NODES:
-        raise ValueError("probe tree exceeds the node limit")
-    _validate_tree(tree)
-    return tree
+def _snapshot(fw, job):
+    rows = fw.store.conn.execute(
+        "SELECT data FROM cascade_probe_records WHERE job=? ORDER BY seq", (job["id"],)).fetchall()
+    return public(job, [r[0] for r in rows], fw.clock())
 
 
-def _public(job: Dict[str, Any], now: float) -> Dict[str, Any]:
-    complete = _complete(job)
-    status = "complete" if complete else "timeout" if now >= job["expires"] else "pending"
-    return {
-        "request_id": job["id"],
-        "status": status,
-        "created_at": job["created_at"],
-        "expires_at": job["expires"],
-        "root_node": job["root_node"],
-        "tree": _aggregate(job),
-        "pending_children": [
-            key for key, value in job.get("children", {}).items() if value is None
-        ],
-    }
-
-
-def create(
-    fw,
-    scope: Any = None,
-    timeout_sec: int = DEFAULT_TIMEOUT,
-    fallback: str = "",
-    actor: str = "operator",
-) -> Dict[str, Any]:
+def create(fw, scope=None, timeout_sec=DEFAULT_TIMEOUT, fallback="", actor="operator"):
     scope = _scope(scope)
-    _prune(fw, fw.clock())
     if type(timeout_sec) is not int or not 1 <= timeout_sec <= MAX_TIMEOUT:
-        raise ValueError(f"timeout_sec must be in range 1..{MAX_TIMEOUT}")
+        raise ValueError("timeout_sec must be in range 1..%d" % MAX_TIMEOUT)
     now = fw.clock()
     rid = "probe-" + secrets.token_hex(12)
-    children = {node: None for node in (fw.workspace.children if fw.workspace else {})}
-    job = {
-        "id": rid,
-        "root_node": fw.node_id,
-        "scope": scope,
-        "created_at": now,
-        "expires": now + timeout_sec,
-        "parent_node": "",
-        "children": children,
-        "local_done": False,
-        "local": {},
-    }
+    job = _new(fw, rid, fw.node_id, scope, now + timeout_sec, "", fallback)
     with fw.store.transaction():
-        _save(fw, job)
-    job["local"] = _probe_local(fw, job, fallback, actor)
-    job["local_done"] = True
-    with fw.store.transaction():
-        _save(fw, job)
-    return _public(job, now)
+        fw.store.conn.execute(
+            "DELETE FROM cascade_probe_jobs WHERE expires<?", (now - RETENTION,))
+        if fw.store.conn.execute("SELECT COUNT(*) FROM cascade_probe_jobs").fetchone()[0] >= 512:
+            raise ValueError("探测任务存量已满，请稍后重试")
+        save(fw, job, initialize=True)
+    _wake(fw)
+    return get(fw, rid)
 
 
-def accept_requests(
-    fw, requests: Any, parent_node: str, fallback: str = "", actor: str = "cascade"
-) -> None:
+def get(fw, request_id):
+    if not isinstance(request_id, str) or not request_id.startswith("probe-") or ID.fullmatch(request_id) is None:
+        raise ValueError("invalid probe request id")
+    with fw.store.transaction(read_only=True):
+        if not load_job(fw, request_id):
+            raise ValueError("probe request not found")
+    # A browser or CLI poll after process restart also resumes persisted work.
+    _wake(fw)
+    with fw.store.transaction(read_only=True):
+        job = load_job(fw, request_id)
+        if not job:
+            raise ValueError("probe request not found")
+        return _snapshot(fw, job)
+
+
+def accept_requests(fw, requests, parent_node, fallback="", actor="cascade"):
     if not isinstance(requests, list) or len(requests) > MAX_REQUESTS:
         raise ValueError("probe request list is invalid")
     if not isinstance(parent_node, str) or ID.fullmatch(parent_node) is None:
         raise ValueError("probe parent identity is invalid")
+    if not requests:
+        return
     now = fw.clock()
+    if parent_node not in _streams(fw, "up"):
+        raise ValueError("probe request came from a non-upstream node")
     for req in requests:
-        if not isinstance(req, dict) or set(req) != {
-            "request_id", "root_node", "scope", "expires_at"
-        }:
+        if not isinstance(req, dict) or set(req) != {"request_id", "root_node", "scope", "expires_at", "path"}:
             raise ValueError("probe request fields are invalid")
         rid = req["request_id"]
-        if (
-            not _valid_request_id(rid)
-            or not isinstance(req["root_node"], str)
-            or ID.fullmatch(req["root_node"]) is None
-        ):
+        if (not isinstance(rid, str) or not rid.startswith("probe-") or ID.fullmatch(rid) is None
+                or not valid_id(req["root_node"])):
             raise ValueError("probe request identity is invalid")
         scope = _scope(req["scope"])
+        parent_path = req["path"]
+        if (not isinstance(parent_path, list) or not 1 <= len(parent_path) < MAX_LEVEL
+                or not all(valid_id(node) for node in parent_path)
+                or len(set(parent_path)) != len(parent_path)
+                or parent_path[0] != req["root_node"] or parent_path[-1] != parent_node
+                or fw.node_id in parent_path):
+            raise ValueError("probe request path does not match its authenticated route")
         expires = _validate_timestamp(req["expires_at"], now, allow_expired=True)
         if expires <= now:
             continue
         with fw.store.transaction():
-            job = _load(fw, rid)
+            job = load_job(fw, rid)
             if job is None:
-                job = {
-                    "id": rid,
-                    "root_node": req["root_node"],
-                    "scope": scope,
-                    "created_at": now,
-                    "expires": expires,
-                    "parent_node": parent_node,
-                    "children": {
-                        node: None
-                        for node in (fw.workspace.children if fw.workspace else {})
-                    },
-                    "local_done": False,
-                    "local": {},
-                }
-                _save(fw, job)
-            elif (
-                job.get("root_node") != req["root_node"]
-                or job.get("scope") != scope
-                or job.get("parent_node") != parent_node
-                or float(job.get("expires", 0)) != expires
-            ):
+                if fw.node_id == req["root_node"]:
+                    raise ValueError("probe root cannot receive its own request")
+                job = _new(fw, rid, req["root_node"], scope, expires, parent_node, fallback, parent_path)
+                if fw.store.conn.execute("SELECT COUNT(*) FROM cascade_probe_jobs").fetchone()[0] >= 512:
+                    continue
+                save(fw, job, initialize=True)
+            elif (job["root_node"] != req["root_node"] or job["scope"] != scope
+                  or job["parent_node"] != parent_node or job["expires"] != expires
+                  or job.get("path") != parent_path + [fw.node_id]):
                 raise ValueError("probe request identity collision")
-        if not job.get("local_done"):
-            job["local"] = _probe_local(fw, job, fallback, actor)
-            job["local_done"] = True
-            with fw.store.transaction():
-                _save(fw, job)
+        if expires > now:
+            _wake(fw)
 
 
-def pending_requests(fw, child: str) -> List[Dict[str, Any]]:
-    if not isinstance(child, str) or ID.fullmatch(child) is None:
-        raise ValueError("probe child identity is invalid")
+def pending_requests(fw, child):
+    if child not in _streams(fw, "down"):
+        return []
     now = fw.clock()
-    _prune(fw, now)
+    with fw.store.transaction(read_only=True):
+        rows = fw.store.conn.execute(
+            "SELECT id FROM cascade_probe_jobs WHERE expires>? ORDER BY rowid LIMIT 64",
+            (now,)).fetchall()
+        result = []
+        for row in rows:
+            job = load_job(fw, row["id"])
+            branch = job["children"].get(child)
+            if not branch or branch["remaining"] <= 0:
+                continue
+            request = dict(request_id=job["id"], root_node=job["root_node"],
+                           scope=job["scope"], expires_at=job["expires"], path=job["path"])
+            proposed = result + [request]
+            if len(json.dumps(proposed, ensure_ascii=False).encode("utf8")) > MAX_REQUEST_BYTES:
+                break
+            result = proposed
+            if len(result) == MAX_REQUESTS:
+                break
+        return result
+
+
+def _result_records(fw, job, after):
+    return [(r[0], r[1]) for r in fw.store.conn.execute(
+        "SELECT data,seq FROM cascade_probe_records WHERE job=? AND seq>? ORDER BY seq LIMIT ?",
+        (job["id"], after, RESULT_BATCH)).fetchall()]
+
+
+def outgoing_results(fw):
+    now = fw.clock()
     result = []
     with fw.store.transaction(read_only=True):
-        for row in fw.store.conn.execute(
-            "SELECT data FROM cascade_probe_jobs ORDER BY rowid"
-        ).fetchall():
-            job = json.loads(row[0])
-            if (
-                job.get("expires", 0) <= now
-                or child not in job.get("children", {})
-                or job["children"].get(child) is not None
-            ):
-                continue
-            result.append(
-                {
-                    "request_id": job["id"],
-                    "root_node": job["root_node"],
-                    "scope": job["scope"],
-                    "expires_at": job["expires"],
-                }
-            )
-            if len(result) >= MAX_REQUESTS:
+        jobs = fw.store.conn.execute(
+            "SELECT id FROM cascade_probe_jobs WHERE upstream<>'' AND dirty=1 "
+            "ORDER BY sent,id LIMIT 16").fetchall()
+        budget = RESULT_BATCH_BYTES
+        for row in jobs:
+            job = load_job(fw, row["id"])
+            records = _result_records(fw, job, job["acked"])
+            selected_rows = []
+            size = 0
+            cursor = job["acked"]
+            for encoded, seq in records:
+                byte_count = len(encoded.encode("utf8"))
+                if size + byte_count > budget:
+                    break
+                selected_rows.append(dict(sequence=seq, record=json.loads(encoded)))
+                size += byte_count
+                cursor = seq
+            if selected_rows:
+                result.append(dict(request_id=job["id"], node_id=fw.node_id,
+                                   revision=cursor, complete=finished(job) and cursor == job["revision"],
+                                   records=selected_rows))
+                budget -= size
+            if budget <= 0:
                 break
     return result
 
 
-def accept_results(fw, child: str, results: Any) -> None:
-    if not isinstance(child, str) or ID.fullmatch(child) is None:
-        raise ValueError("probe child identity is invalid")
+def accept_results(fw, child, results):
+    if child not in _streams(fw, "down"):
+        raise ValueError("probe result came from a non-downstream node")
     if not isinstance(results, list) or len(results) > MAX_REQUESTS:
         raise ValueError("probe result list is invalid")
+    acknowledgements = []
+    now = fw.clock()
     with fw.store.transaction():
         for item in results:
-            if not isinstance(item, dict) or set(item) != {
-                "request_id", "node_id", "level", "tree", "complete"
-            }:
+            if (not isinstance(item, dict) or set(item) !=
+                    {"request_id", "node_id", "revision", "records", "complete"}
+                    or item["node_id"] != child or type(item["revision"]) is not int
+                    or not 0 < item["revision"] <= 25000 or type(item["complete"]) is not bool
+                    or not isinstance(item["request_id"], str) or ID.fullmatch(item["request_id"]) is None
+                    or not item["request_id"].startswith("probe-")
+                    or not isinstance(item["records"], list) or len(item["records"]) > RESULT_BATCH):
                 raise ValueError("probe result fields are invalid")
-            if (
-                item["node_id"] != child
-                or type(item["level"]) is not int
-                or not 1 <= item["level"] <= MAX_LEVEL
-                or type(item["complete"]) is not bool
-                or not _valid_request_id(item["request_id"])
-            ):
-                raise ValueError("probe result source is invalid")
-            _validate_tree(item["tree"])
-            if not item["tree"] or not (
-                item["tree"][0]["node_id"] == child
-                and item["tree"][0]["level"] == item["level"]
-                and item["tree"][0]["path"] == [child]
-            ):
-                raise ValueError("probe result tree does not contain its source node")
-            job = _load(fw, item["request_id"])
-            if job and child in job.get("children", {}) and item["complete"]:
-                # A late result is harmless, but it must never revive a job
-                # whose request has already expired.
-                if job.get("expires", 0) > fw.clock():
-                    job["children"][child] = {
-                        "node_id": child,
-                        "level": item["level"],
-                        "tree": item["tree"],
-                    }
-                    _save(fw, job)
-
-
-def outgoing_results(fw) -> List[Dict[str, Any]]:
-    now = fw.clock()
-    _prune(fw, now)
-    result = []
-    with fw.store.transaction(read_only=True):
-        for row in fw.store.conn.execute(
-            "SELECT data FROM cascade_probe_jobs ORDER BY rowid"
-        ).fetchall():
-            job = json.loads(row[0])
-            if (
-                not job.get("parent_node")
-                or job.get("expires", 0) <= now
-                or not _complete(job)
-            ):
+            if not item["records"]:
+                raise ValueError("probe result batch must contain at least one record")
+            last = item["records"][-1]
+            if (not isinstance(last, dict) or set(last) != {"sequence", "record"}
+                    or type(last.get("sequence")) is not int
+                    or item["revision"] != last["sequence"]):
+                raise ValueError("probe result cursor does not match its final record")
+            job = load_job(fw, item["request_id"])
+            if (not job or child not in job["children"]
+                    or (job["expires"] < now - RETENTION)):
+                acknowledgements.append(dict(request_id=item["request_id"], revision=item["revision"]))
                 continue
-            tree = _aggregate(job)
-            result.append(
-                {
-                    "request_id": job["id"],
-                    "node_id": fw.node_id,
-                    "level": fw.level,
-                    "tree": tree,
-                    "complete": True,
-                }
-            )
-            if len(result) >= MAX_REQUESTS:
-                break
-    return result
+            branch = job["children"][child]
+            for entry in item["records"]:
+                if (not isinstance(entry, dict) or set(entry) != {"sequence", "record"}
+                        or type(entry["sequence"]) is not int
+                        or not isinstance(entry["record"], dict)):
+                    raise ValueError("invalid probe result sequence")
+                seq = entry["sequence"]
+                if seq <= branch["seq"]:
+                    continue
+                if seq != branch["seq"] + 1:
+                    raise ValueError("probe result sequence gap")
+                record = dict(entry["record"])
+                if "device" in record:
+                    _fit_device_record(record)
+                append(fw, job, record, child=child)
+                branch["seq"] = seq
+            if item["complete"] and branch["remaining"] != 0:
+                raise ValueError("probe branch declared completion with missing records")
+            save(fw, job, dirty_children={child})
+            acknowledgements.append(dict(request_id=item["request_id"], revision=branch["seq"]))
+    return acknowledgements
 
 
-def get(fw, request_id: str) -> Dict[str, Any]:
-    _prune(fw, fw.clock())
-    if not _valid_request_id(request_id):
-        raise ValueError("invalid probe request id")
-    with fw.store.transaction(read_only=True):
-        job = _load(fw, request_id)
-    if not job:
-        raise ValueError("probe request not found")
-    return _public(job, fw.clock())
+def accept_acks(fw, parent, acknowledgements):
+    if not acknowledgements:
+        return
+    if parent not in _streams(fw, "up"):
+        raise ValueError("probe acknowledgement came from a non-upstream node")
+    if not isinstance(acknowledgements, list) or len(acknowledgements) > MAX_REQUESTS * 4:
+        raise ValueError("probe acknowledgements are invalid")
+    now = fw.clock()
+    with fw.store.transaction():
+        for ack in acknowledgements:
+            if not isinstance(ack, dict) or set(ack) != {"request_id", "revision"}:
+                raise ValueError("probe acknowledgement fields are invalid")
+            if (not isinstance(ack["request_id"], str) or not ack["request_id"].startswith("probe-")
+                    or ID.fullmatch(ack["request_id"]) is None or type(ack["revision"]) is not int
+                    or not 0 <= ack["revision"] <= 25000):
+                raise ValueError("probe acknowledgement identity is invalid")
+            job = load_job(fw, ack["request_id"])
+            if job and job["parent_node"] == parent and job["expires"] >= now - RETENTION:
+                job["acked"] = min(job["revision"], max(job["acked"], ack["revision"]))
+                save(fw, job)
+                fw.store.conn.execute("UPDATE cascade_probe_jobs SET sent=? WHERE id=?",
+                                      (now, job["id"]))
+
+
+def summary_status(snapshot):
+    if snapshot["status"] != "complete":
+        return snapshot["status"]
+    if (snapshot["summary"]["failed"] or snapshot["summary"]["denied"]
+            or snapshot["summary"]["truncated"] or snapshot["unmatched_nodes"]
+            or any(x["status"] in ("partial", "failed", "denied") for x in snapshot["tree"])):
+        return "partial"
+    return "complete"

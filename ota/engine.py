@@ -18,6 +18,7 @@ v1.1 语义（设计说明第 9 节，缺口编号 G1-G12）：
 - tick() 按 strategy.timeout_sec 判超时（G12）。
 """
 
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -99,6 +100,9 @@ class Framework:
                  notifier: Optional[Notifier] = None,
                  node_attributes: Optional[Dict] = None):
         self.workspace = None
+        self._probe_lock = threading.Lock()
+        self._probe_worker = None
+        self._probe_closed = False
         self.level = level
         self.store = store
         self.audit = audit
@@ -127,6 +131,11 @@ class Framework:
         （v2.9.3 起仲裁连接复用，不再每次事务后关闭）。测试与进程收尾统一
         调这个方法，避免只关 store 漏掉 audit。
         """
+        with self._probe_lock:
+            self._probe_closed = True
+            worker = self._probe_worker
+        if worker:
+            worker.close()
         for obj in (self.audit, self.store):
             closer = getattr(obj, "close", None)
             if callable(closer):

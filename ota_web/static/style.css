@@ -697,3 +697,61 @@ button.link:hover { text-decoration-style: solid; }
 #entry-palette {margin:10px 0}
 #entry-palette select {margin-left:8px}
 @media(max-height:780px){.nav-label{padding-top:4px}.nav-item{padding-block:7px}}
+
+/* Cascade probe scope and per-device diagnostics */
+.probe-scope {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(130px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.probe-scope .field { min-width: 0; margin: 0; }
+.probe-scope .hint { min-height: 28px; }
+.cascade-probe .card-head { align-items: flex-start; gap: 16px; }
+.cascade-probe .card-head .sub { margin-top: 5px; }
+.probe-output { margin-top: 16px; }
+.probe-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.probe-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 49px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.probe-summary strong { color: var(--text-3); font-size: 10.5px; font-weight: 500; }
+.probe-node {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+.probe-node > strong { overflow-wrap: anywhere; font-family: var(--mono); font-size: 11px; }
+.probe-error { color: var(--danger); overflow-wrap: anywhere; font-size: 11px; }
+.probe-pending { margin: 4px 0 12px; color: var(--text-2); font-size: 12px; }
+.probe-table { min-width: 1050px; }
+.probe-table td { vertical-align: top; }
+.probe-table td .badge { white-space: nowrap; }
+@media (max-width: 1080px) {
+  .probe-scope { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
+  .probe-scope .field:last-child { max-width: 180px; }
+}
+@media (max-width: 540px) {
+  .probe-scope { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .probe-scope .field:last-child { max-width: none; }
+  .cascade-probe .card-head { flex-direction: column; }
+}

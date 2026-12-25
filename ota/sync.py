@@ -24,6 +24,30 @@ def _token(peer):
     return token
 
 
+def _bounded_reply(reply):
+    """Keep cascade replies within the shared transport frame size.
+
+    Probe results use their own acknowledgement cursor and are replayable.
+    Campaign requests and reconciliation queries are durable too, so they can
+    be regenerated on the next heartbeat if an optional part has to be deferred.
+    """
+    def size():
+        return len(json.dumps(reply).encode("utf8"))
+
+    for field in (None, "probe_requests", "probe_acks", "queries", "requests"):
+        if size() <= MAX_BODY:
+            return reply
+        if field is None:
+            continue
+        if field in ("probe_requests", "probe_acks", "requests"):
+            reply[field] = []
+        else:
+            reply.pop(field, None)
+    if size() > MAX_BODY:
+        raise ValueError("cascade reply exceeds the transport limit")
+    return reply
+
+
 def _accept(fw, body, authorization, keys):
     if not isinstance(body, dict) or not isinstance(body.get("frame"), dict):
         raise ValueError("缺少快照")
@@ -37,18 +61,18 @@ def _accept(fw, body, authorization, keys):
     from .cascade_probe import accept_results, pending_requests
     with fw.store.transaction():
         ack = fw.receive_report(frame)
-        pending, queries = [], {}
+        pending, queries, probe_acks = [], {}, []
         if ack["accepted"]:
             from .catalog import receive
             receive(fw, node, body.get("catalog", []))
             pending = exchange(fw, node, body.get("updates", []), body.get("checks") is True,
                                queries if body.get("lookup") is True else None, frame["sequence"])
-    accept_results(fw, node, body.get("probe_results", []))
-    reply = dict(parent=fw.node_id, ack=ack, requests=pending,
+            probe_acks = accept_results(fw, node, body.get("probe_results", []))
+    reply = dict(parent=fw.node_id, ack=ack, requests=pending, probe_acks=probe_acks,
                  probe_requests=pending_requests(fw, node))
     if queries:
         reply["queries"] = queries
-    return reply
+    return _bounded_reply(reply)
 
 
 def _server(fw, cfg):
@@ -174,8 +198,12 @@ class CascadeRuntime:
             if self.cfg.get("share_catalog") is True:
                 from .catalog import export
                 payload["catalog"] = export(fw)
-                if len(json.dumps(payload)) > MAX_BODY:
-                    del payload["catalog"]
+            if len(json.dumps(payload)) > MAX_BODY:
+                payload.pop("catalog", None)
+            if len(json.dumps(payload)) > MAX_BODY:
+                payload["probe_results"] = []
+            if len(json.dumps(payload)) > MAX_BODY:
+                raise ValueError("ordinary cascade heartbeat exceeds the transport limit")
             fw.store.conn.execute("INSERT OR REPLACE INTO sync_pending VALUES(?,?,?)",
                                   (target, frame["sequence"], json.dumps(payload)))
         # No database locks while awaiting the network. Reconnect sends the newest
@@ -190,7 +218,8 @@ class CascadeRuntime:
                     "uid", "group", "instance", "version", "expires", "route"}:
                 raise ValueError("升级请求字段无效")
             submit(fw, source=target, **request)
-        from .cascade_probe import accept_requests
+        from .cascade_probe import accept_acks, accept_requests
+        accept_acks(fw, target, reply.get("probe_acks", []))
         accept_requests(fw, reply.get("probe_requests", []), target, actor="cascade")
         with fw.store.transaction():
             acknowledge(fw, payload["updates"])

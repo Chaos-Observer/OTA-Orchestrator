@@ -172,13 +172,17 @@ def _run_probe(inst, target, cfg, token, fallback):
     return _validated(frame.get("data"))
 
 
-def probe(fw, iid, did, fallback="", automatic=False, actor="operator"):
+def probe(fw, iid, did, fallback="", automatic=False, actor="operator", *,
+          deadline=None, snapshot=False):
+    """Optionally return the exact accepted sample, never the last cached observation."""
     token = uuid4().hex
     with fw._atomic():
         inst, target, cfg = _target(fw, iid, did)
         if cfg["mode"] not in ("polling", "hybrid") and (automatic or cfg["mode"] != "manual"):
             raise ValueError("该实例未启用探测")
         now = fw.clock()
+        if deadline is not None and now >= deadline:
+            return dict(device_id=did, result="expired")
         state = _state(fw, iid, did)
         if automatic and now - state.get("last_probe_at", -cfg["interval_sec"]) < cfg["interval_sec"]:
             return {"device_id": did, "result": "not_due"}
@@ -193,16 +197,17 @@ def probe(fw, iid, did, fallback="", automatic=False, actor="operator"):
                 or db.execute("SELECT 1 FROM tasks WHERE device_id=? AND (state IN ('RUNNING','RETRYING')"
                               " OR (state='PENDING' AND claimed_by<>'' AND lease_until>?))", (did, now)).fetchone()):
             return {"device_id": did, "result": "busy"}
+        timeout = cfg["timeout_sec"] if deadline is None else min(cfg["timeout_sec"], deadline - now)
         db.execute("INSERT INTO probe_leases VALUES(?,?,?,?,?)",
-                   (token, iid, did, json.dumps(resources), now + cfg["timeout_sec"] + 10))
+                   (token, iid, did, json.dumps(resources), now + timeout + 10))
     error = ""
     try:
-        data = _run_probe(inst, target, cfg, token, fallback)
+        data = _run_probe(inst, target, dict(cfg, timeout_sec=timeout), token, fallback)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
         error = str(exc)[:240] or "探测失败"
     with fw._atomic():
         lease = db.execute("DELETE FROM probe_leases WHERE token=? AND expires>?", (token, fw.clock()))
-        if not lease.rowcount:
+        if not lease.rowcount or (deadline is not None and fw.clock() >= deadline):
             return {"device_id": did, "result": "expired"}
         try:
             current, current_target, current_cfg = _target(fw, iid, did)
@@ -214,8 +219,16 @@ def probe(fw, iid, did, fallback="", automatic=False, actor="operator"):
         latest["last_probe_at"] = fw.clock()
         latest["probe_error"] = error
         if not error and latest.get("observed_at") == state.get("observed_at"):
-            _observe(fw, iid, did, latest, data, "probe", fw.clock(), actor)
-            return dict(device_id=did, result="ok", online=data["online"], error="")
+            stamp = fw.clock()
+            _observe(fw, iid, did, latest, data, "probe", stamp, actor)
+            result = dict(device_id=did, result="ok", online=data["online"], error="")
+            if snapshot:
+                version = data.get("current_version")
+                target_version = current.target_version_ptr.version
+                comparable = data["online"] and version and data.get("version_comparable", True)
+                result["sample"] = dict(data, observed_at=stamp, target_version=target_version,
+                                        version_matches=(version == target_version if comparable else None))
+            return result
         _save(fw, iid, did, latest)
         if error:
             fw._audit("device_probe_failed", actor, dict(instance_id=iid, device_id=did))

@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 PASS = []
@@ -349,17 +350,66 @@ def check_event_labels(b):
       return o;})()""")
     if rows is None:
         skip("审计事件类型都有中文标签", "审计表读不到")
+    elif not rows:
+        skip("审计事件类型都有中文标签", "当前运行库没有审计记录，无法检查标签映射")
     else:
         bad = sorted(set(r["raw"] or r["label"] for r in rows
                          if not CJK.search(r["label"] or "")))
-        check(bool(rows), "审计表读到事件行", "%d 行" % len(rows or []))
-        if rows:
-            check(not bad, "审计事件类型都有中文标签",
-                  "主标签是英文原名：%s" % bad[:6] if bad else
-                  "%d 种类型" % len(set(r["raw"] for r in rows)))
+        check(not bad, "审计事件类型都有中文标签",
+              "主标签是英文原名：%s" % bad[:6] if bad else
+              "%d 种类型" % len(set(r["raw"] for r in rows)))
     b.js("var box=document.getElementById('audit-scope');"
          "if(box && box.checked) box.click()")
     time.sleep(1.2)
+
+
+def check_cascade_probe(b, base):
+    """Exercise the read-only scope form through the real page and API."""
+    # Chrome profile is kept for screenshots. Clear an older recovery handle
+    # so the page does not auto-resume it before this test creates a request.
+    b.js("sessionStorage.removeItem('ota.cascade.probe')")
+    b.hash_("ops")
+    fields = b.js("""(function(){return ["probe-node-ids","probe-levels","probe-instance-ids",
+      "probe-device-ids","probe-timeout"].every(function(id){return !!document.getElementById(id)})})()""")
+    check(fields, "级联即时调取范围表单完整")
+    if not fields:
+        return
+    b.js("""document.getElementById('probe-node-ids').value='browser-check-node';
+      document.getElementById('probe-levels').value='1';
+      document.getElementById('probe-instance-ids').value='';
+      document.getElementById('probe-device-ids').value='';
+      document.getElementById('probe-timeout').value='3';
+      document.getElementById('cascade-probe-start').click();""")
+    end = time.monotonic() + 12
+    request_id = ""
+    result = None
+    while time.monotonic() < end:
+        request_id = request_id or b.js("sessionStorage.getItem('ota.cascade.probe')") or ""
+        if request_id:
+            try:
+                with urllib.request.urlopen(
+                        base + "/api/ota/cascade/devices/probe?request_id=" +
+                        urllib.parse.quote(request_id), timeout=4) as response:
+                    payload = json.load(response)
+                result = payload.get("data") or payload
+            except Exception:
+                result = None
+            if result and result.get("status") in ("complete", "partial"):
+                break
+        time.sleep(.2)
+    if result and result.get("status") in ("complete", "partial"):
+        b.wait_for("(document.querySelector('#cascade-probe-result')?.innerText||'').includes('browser-check-node')",
+                   limit=5, step=.1)
+    rendered = b.js("document.querySelector('#cascade-probe-result')?.innerText") or ""
+    check("browser-check-node" in rendered,
+          "\u7ea7\u8054\u9875\u9762\u4fdd\u7559\u9009\u5b9a\u7684\u8282\u70b9\u8303\u56f4")
+    unmatched = bool(result and "browser-check-node" in (result.get("unmatched_nodes") or []))
+    check(bool(result and result.get("status") in ("complete", "partial") and unmatched),
+          "\u7ea7\u8054\u9875\u9762\u5448\u73b0\u7a7a\u8303\u56f4\u7684\u7ed3\u675f\u7ed3\u679c",
+          "\u72b6\u6001=%s unmatched=%s" % (
+              result.get("status") if result else "pending", result.get("unmatched_nodes") if result else []))
+    check("可达节点" in (b.js("document.querySelector('.cascade-probe')?.innerText") or ""),
+          "级联调取表单有范围说明")
 
 
 def check_badges(b):
@@ -647,7 +697,8 @@ def check_understandability(b):
             on.querySelectorAll('.enum-raw').forEach(function(n){
               r.raw.push((n.textContent||'').trim());});
             var e=on.querySelector('.view-intro');
-            if(e){var t=e.innerText||'';r.intro={len:t.length,hasNext:/下一步|第一次用/.test(t)};}
+            if(e){var t=e.innerText||'';r.intro={len:t.length,
+            hasNext:!!e.querySelector('.intro-next,.intro-first')};}
           }
           return r;})()""") or {}
         for x in info.get("terms") or []:
@@ -745,6 +796,8 @@ def main(argv=None):
         check_page_clean(b)
         b.hash_("ops")
         b.shot("04-ops.png")
+        print("[4c] 级联设备范围与逐级探测")
+        check_cascade_probe(b, base)
 
         print("[4a] 审计摘要列的可读性")
         check_audit_summary(b)
