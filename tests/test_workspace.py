@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from examples.mock_fleet import devices, generate, load_site
-from ota import Executor, Workspace, create_bundle, import_bundle
+from ota import Executor, Workspace, create_bundle, import_bundle, make_framework
 from ota.campaign import _apply_id, campaigns, submit
 from ota.sync import CascadeRuntime
 from ota_web.server import ApiError, OtaHandler, WebState
@@ -80,6 +80,24 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(rows[0]["latest"]["status"], "SUCCESS")
             self.assertIs(rows[0]["version_matches"], False)
             self.assertIsNone(rows[1]["version_matches"])
+
+    def test_identity_survives_daemon_and_web_attachment(self):
+        identity = {"role": "line", "rack": 4}
+        ws = Workspace(self.ws.home, dict(self.ws.spec, identity=identity))
+        # The daemon and WebState construct a framework before attaching node.yaml.
+        with make_framework(ws.level, ws.node, state_root=str(ws.state)) as fw:
+            ws.attach(fw)
+            self.assertEqual(fw.cascade_report()["node_attributes"], identity)
+            self.assertIsNot(fw.node_attributes, ws.identity)
+        web = WebState(str(ws.state), ws.level, ws.node, config_root=str(ws.config))
+        web.workspace = ws
+        handler = object.__new__(OtaHandler)
+        handler.state = web
+        with web.fw():
+            for path in ("health", "meta", "workspace"):
+                self.assertEqual(handler._api("GET", path, {}, {})["identity"], identity)
+        with ws.framework(node_attributes={"role": "override"}) as explicit:
+            self.assertEqual(explicit.node_attributes, {"role": "override"})
 
     def test_identity_and_listener_constraints(self):
         wrong = Workspace(self.ws.home, dict(self.ws.spec, id="wrong"))

@@ -237,6 +237,10 @@ class Workspace:
                 db.execute("INSERT INTO node_identity VALUES(1,?,?)", (self.node, self.level))
             elif tuple(row) != (self.node, self.level):
                 raise ValueError("node.yaml 与运行库节点身份不符")
+        # serve and WebState can attach a separately constructed framework.
+        # Keep explicit runtime attributes, otherwise use the same identity as framework().
+        if not fw.node_attributes:
+            fw.node_attributes = dict(self.identity)
         fw.workspace = self
         return fw
 
