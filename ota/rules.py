@@ -115,16 +115,38 @@ def load_type_template(path: str) -> TypeTemplate:
     )
 
 
+def resolve_script_dir(root: str, directory: str) -> str:
+    """Resolve a portable reference for the local runtime."""
+    if not isinstance(directory, str):
+        raise ConfigError("程序目录必须是字符串")
+    if not directory.startswith("@config/"):
+        return directory
+    base = os.path.realpath(root)
+    resolved = os.path.realpath(os.path.join(base, directory[len("@config/"):]))
+    if os.path.commonpath([base, resolved]) != base:
+        raise ConfigError("程序目录超出配置根目录")
+    return resolved
+
+
+def portable_script_dir(root: str, directory: str) -> str:
+    """Keep programs stored under config relocatable after a Web edit."""
+    if not os.path.isabs(directory):
+        return directory
+    base, resolved = os.path.realpath(root), os.path.realpath(directory)
+    try:
+        if os.path.commonpath([base, resolved]) == base:
+            return "@config/" + os.path.relpath(resolved, base).replace(os.sep, "/")
+    except ValueError:  # Different Windows volumes
+        pass
+    return directory
+
+
 def load_instance(path: str) -> Instance:
     d = _load_file(path)
     d["type_id"] = validate_type_id(d.get("type_id"))
     directory = d.get("script_ref", {}).get("script_dir", "")
-    if isinstance(directory, str) and directory.startswith("@config/"):
-        root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
-        resolved = os.path.realpath(os.path.join(root, directory[len("@config/"):]))
-        if os.path.commonpath([os.path.realpath(root), resolved]) != os.path.realpath(root):
-            raise ConfigError("程序目录超出配置根目录")
-        d["script_ref"]["script_dir"] = resolved
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+    d["script_ref"]["script_dir"] = resolve_script_dir(root, directory)
     if "targets" in d and (not isinstance(d["targets"], list) or not d["targets"]):
         raise ConfigError("targets 必须是非空列表")
     if "targets" in d and d.get("member_snapshot", {}).get("device_ids"):

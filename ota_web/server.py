@@ -912,7 +912,9 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return results
             if path == "config/program-preview":
                 from ota.program import resolve, validate_overrides
-                directory = b.get("script_dir") or self.state.script_dir
+                from ota.rules import resolve_script_dir
+                directory = resolve_script_dir(self.state.config_root,
+                                               b.get("script_dir") or self.state.script_dir)
                 program = b.get("program", {})
                 if not isinstance(directory, str) or not os.path.isfile(os.path.join(directory, "script.yaml")):
                     raise ApiError(400, "请指定包含 script.yaml 的程序目录")
@@ -929,8 +931,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return result
             if path == "config/instances":
                 # 创建/更新实例配置：写 YAML 前先校验，锁定实例禁止覆盖
-                from ota.rules import (load_rule_template, load_type_template,
-                                    validate_instance, validate_type_id)
+                from ota.rules import (load_rule_template, load_type_template, portable_script_dir,
+                                       resolve_script_dir, validate_instance, validate_type_id)
                 import yaml
                 iid = safe_id(b.get("instance_id"), "instance_id")
                 tid = validate_type_id(b.get("type_id"))
@@ -957,7 +959,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                         script_version=b.get("script_version", "1.0.0"),
                         script_hash=b.get("script_hash", ""),
                         source=b.get("script_source", "ops_maintained"),
-                        script_dir=b.get("script_dir", ""), program=b.get("program", {})),
+                        script_dir=resolve_script_dir(root, b.get("script_dir", "")),
+                        program=b.get("program", {})),
                     strategy=Strategy(**{k: v for k, v in b.get("strategy", {}).items()
                                          if k in Strategy.__dataclass_fields__}),
                     device_selector=DeviceSelector(
@@ -989,6 +992,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                             "captured_at": inst.device_selector.captured_at,
                             "device_ids": inst.device_selector.member_snapshot},
                     }
+                    payload["script_ref"]["script_dir"] = portable_script_dir(root, inst.script_ref.script_dir)
                     if inst.monitoring:
                         payload["monitoring"] = inst.monitoring
                     if inst.targets:

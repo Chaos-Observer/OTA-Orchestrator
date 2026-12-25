@@ -111,7 +111,15 @@ class FieldInstanceCrudTests(unittest.TestCase):
                     self.assertEqual(len(response["data"]), 5)
                     archive_count = len(list((config_root / "manifests").glob("*.json")))
 
+                    for path in sorted((config_root / "manifests").glob("*.json")):
+                        status, response = self._request(
+                            base, "/api/ota/versions/publish", "POST", {"path": path.name})
+                        self.assertEqual(status, 200, response)
                     for payload in payloads:
+                        status, response = self._request(
+                            base, "/api/ota/config/program-preview", "POST",
+                            {"script_dir": payload["script_dir"]})
+                        self.assertEqual(status, 200, response)
                         status, response = self._request(
                             base, "/api/ota/config/instances", "POST", payload)
                         self.assertEqual(status, 200, response)
@@ -120,6 +128,20 @@ class FieldInstanceCrudTests(unittest.TestCase):
                             base, "/api/ota/instances/" + payload["instance_id"])
                         self.assertEqual(status, 200)
                         self.assertEqual(response["data"]["type_id"], payload["type_id"])
+                        script_dir = response["data"]["script_ref"]["script_dir"]
+                        self.assertTrue((Path(script_dir) / "script.yaml").is_file())
+                        # Editing a live instance supplies the resolved directory. Keep YAML portable.
+                        status, response = self._request(base, "/api/ota/config/instances", "POST",
+                                                         dict(payload, script_dir=script_dir))
+                        self.assertEqual(status, 200, response)
+                        file = config_root / "instances" / (payload["instance_id"] + ".yaml")
+                        saved = yaml.safe_load(file.read_text("utf8"))
+                        self.assertEqual(saved["script_ref"]["script_dir"], payload["script_dir"])
+                        status, response = self._request(
+                            base, "/api/ota/runs/preview", "POST",
+                            {"instance_id": payload["instance_id"], "target_version": payload["version"]})
+                        self.assertEqual(status, 200, response)
+                        self.assertEqual(len(response["data"]["targets"]), 2)
 
                     status, response = self._request(base, "/api/ota/config/plan")
                     self.assertEqual(status, 200)
