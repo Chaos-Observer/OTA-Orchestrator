@@ -153,6 +153,9 @@ class Store:
                 last_seen REAL NOT NULL DEFAULT 0,
                 stale INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS cascade_probe_jobs (
+                id TEXT PRIMARY KEY, data TEXT NOT NULL
+            );
             """)
             self._commit()
             self._migrate_child_views()

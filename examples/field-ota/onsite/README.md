@@ -104,3 +104,28 @@ ssh -L 8767:127.0.0.1:28741 <field-user>@<field-host>
 CAN 示例使用 `can1`、`tx_id: 18` 和 `rx_id: 18`。真实设备在 `0x012` 上回应版本请求，资料目录中的旧 `mcu_version` 二进制与当前源码和现场报文不一致，因此脚本集改用自带的 `tools/can_probe.py`。探针只发送停止周期上报帧和版本查询帧，不发送 `OTA_FUNC_START`、固件包或任何刷写命令，也不会修改 `/opt/mcu/ota.log`。协议细节见 [CAN_PROTOCOL.md](CAN_PROTOCOL.md)。
 
 部署前先在目标节点检查 `ip -details link show can1` 和 `candump -L can1`。现场 `can0` 处于 `ERROR-PASSIVE` 时不能据此判断设备无响应，也不能把它加入已验证目标。
+
+
+## 一次性调取任意级联层级设备信息
+
+运维页面的“级联探测”会创建一次只读探测请求。请求从当前节点沿级联同步链路逐级下发，每个节点只探测自己的启用设备，然后返回按节点聚合的结果。它不会创建 OTA 切换单，也不会发送刷写命令。
+
+API 用法如下。
+
+```bash
+TOKEN=$(cat <workspace>/web.token)
+curl -sS -X POST \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"scope":"all","timeout_sec":30,"operator":"ops"}' \
+  http://<root-host>:<web-port>/api/ota/cascade/devices/probe
+```
+
+返回中的 `request_id` 可以查询一次性结果。
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  'http://<root-host>:<web-port>/api/ota/cascade/devices/probe?request_id=<request-id>'
+```
+
+`scope` 支持 `all`，也支持按 `node_ids`、绝对 `levels`、`instance_ids` 和 `device_ids` 筛选。返回 `tree` 是节点聚合列表，每个节点包含设备版本、在线状态、版本匹配结果、探针结果和设备属性。`status` 为 `complete` 时表示所有已连接的直属下级都返回了结果，`pending_children` 表示仍在等待的直属下级。超时后结果仍保留，状态会标为 `timeout`，已经收到的节点结果不会丢失。

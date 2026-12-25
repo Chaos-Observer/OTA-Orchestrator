@@ -1204,6 +1204,26 @@ async function probeDevices(rows) {
   } finally { probingDevices = false; loadDevices(); }
 }
 
+async function probeCascadeDevices() {
+  if (!writable()) return;
+  try {
+    toast("info", "级联设备探测已发起", "正在逐级等待下级节点回传");
+    var job = await api("cascade/devices/probe", {scope: "all", timeout_sec: 30, operator: operator()});
+    var current = job;
+    while (current.status === "pending") {
+      await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+      current = await api("cascade/devices/probe?request_id=" + encodeURIComponent(job.request_id));
+    }
+    var nodes = current.tree || [];
+    var devices = nodes.reduce(function (n, node) { return n + (node.devices || []).length; }, 0);
+    var online = nodes.reduce(function (n, node) { return n + (node.devices || []).filter(function (x) { return x.online === true; }).length; }, 0);
+    toast(current.status === "complete" ? "ok" : "warn", current.status === "complete" ? "级联设备探测完成" : "级联设备探测超时",
+      "节点 " + nodes.length + " · 设备 " + devices + " · 在线 " + online +
+      (current.pending_children && current.pending_children.length ? " · 待回传 " + current.pending_children.join(", ") : ""));
+    await refresh({silent: true});
+  } catch (e) { toast("err", "级联设备探测失败", e.message); }
+}
+
 function renderInstances() {
   var h = '<div class="toolbar">' +
     '<div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
@@ -3825,7 +3845,8 @@ function renderOps() {
   h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>实例锁</h2>' +
     '<div class="card-actions"><button class="btn btn-sm" data-action="tick"' + (writable() ? "" : " disabled") +
     ">超时扫描</button><button class=\"btn btn-sm\" data-action=\"cascade\"" + (writable() && S.meta.level > 1 ? "" : " disabled") +
-    ">级联上报</button></div></div><div class=\"card-body tight\">";
+    ">级联上报</button><button class=\"btn btn-sm\" data-action=\"cascade-probe\"" + (writable() ? "" : " disabled") +
+    ">级联探测</button></div></div><div class=\"card-body tight\">";
   var lockRows = Object.keys(locks);
   if (!lockRows.length) {
     h += '<div class="table-empty">无实例</div>';
@@ -4660,6 +4681,7 @@ function handleAction(action, el) {
     case "plan-recheck": loadConfig(true); break;
     case "tick": postSimple("tick", "超时扫描"); break;
     case "cascade": postSimple("cascade-report", "级联上报"); break;
+    case "cascade-probe": probeCascadeDevices(); break;
     case "code-filter": S.filters.codeSev = el.getAttribute("data-key") || "all"; renderSystem(); break;
     case "bundle-create": bundleCreate(); break;
     case "bundle-inspect": bundleInspect(false); break;

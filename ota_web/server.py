@@ -454,6 +454,9 @@ class OtaHandler(BaseHTTPRequestHandler):
             if path == "devices":
                 from ota.monitoring import inventory
                 return inventory(fw, q.get("instance_id"))
+            if path == "cascade/devices/probe":
+                from ota.cascade_probe import get
+                return get(fw, q.get("request_id") or q.get("id"))
             if path == "instances":
                 return [plain(i) for i in fw.store.list_instances()]
             if len(parts) == 2 and parts[0] == "instances":
@@ -805,6 +808,13 @@ class OtaHandler(BaseHTTPRequestHandler):
                         return report(fw, iid, b["device_id"], b["data"], b.get("observed_at"))
                     return probe(fw, iid, b["device_id"], self.state.script_dir,
                                  actor=b.get("operator") or "web")
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            if path == "cascade/devices/probe":
+                from ota.cascade_probe import create
+                try:
+                    return create(fw, b.get("scope", "all"), b.get("timeout_sec", 20),
+                                  self.state.script_dir, actor=b.get("operator") or "web")
                 except ValueError as exc:
                     raise ApiError(400, str(exc)) from exc
             if path == "runs" or path == "runs/preview":

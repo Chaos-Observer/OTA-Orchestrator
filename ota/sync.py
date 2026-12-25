@@ -34,6 +34,7 @@ def _accept(fw, body, authorization, keys):
         raise PermissionError("节点未认证")
     if (body.get("parent") != fw.node_id or frame.get("level") != fw.workspace.children[node]["level"]):
         raise ValueError("上报关系不符")
+    from .cascade_probe import accept_results, pending_requests
     with fw.store.transaction():
         ack = fw.receive_report(frame)
         pending, queries = [], {}
@@ -42,7 +43,9 @@ def _accept(fw, body, authorization, keys):
             receive(fw, node, body.get("catalog", []))
             pending = exchange(fw, node, body.get("updates", []), body.get("checks") is True,
                                queries if body.get("lookup") is True else None, frame["sequence"])
-    reply = dict(parent=fw.node_id, ack=ack, requests=pending)
+    accept_results(fw, node, body.get("probe_results", []))
+    reply = dict(parent=fw.node_id, ack=ack, requests=pending,
+                 probe_requests=pending_requests(fw, node))
     if queries:
         reply["queries"] = queries
     return reply
@@ -165,7 +168,9 @@ class CascadeRuntime:
         target = self.parent["id"]
         with fw.store.transaction():
             frame = fw.cascade_report()
-            payload = dict(parent=target, frame=frame, updates=updates(fw), checks=True, lookup=True)
+            from .cascade_probe import outgoing_results
+            payload = dict(parent=target, frame=frame, updates=updates(fw), checks=True, lookup=True,
+                           probe_results=outgoing_results(fw))
             if self.cfg.get("share_catalog") is True:
                 from .catalog import export
                 payload["catalog"] = export(fw)
@@ -185,6 +190,8 @@ class CascadeRuntime:
                     "uid", "group", "instance", "version", "expires", "route"}:
                 raise ValueError("升级请求字段无效")
             submit(fw, source=target, **request)
+        from .cascade_probe import accept_requests
+        accept_requests(fw, reply.get("probe_requests", []), target, actor="cascade")
         with fw.store.transaction():
             acknowledge(fw, payload["updates"])
             resend_receipts(fw, target, reply.get("queries", {}))
