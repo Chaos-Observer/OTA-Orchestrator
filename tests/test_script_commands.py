@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 
 from ota.program import resolve, resolve_command
-from ota.scripts import invoke_script
+from ota.scripts import (
+    MAX_SCRIPT_INPUT_BYTES, MAX_SCRIPT_STDERR_BYTES, MAX_SCRIPT_STDOUT_BYTES, invoke_script,
+)
 
 
 class ScriptCommandTests(unittest.TestCase):
@@ -63,6 +65,42 @@ class ScriptCommandTests(unittest.TestCase):
             self.assertEqual(frame["data"]["env"], "dev-1")
             self.assertIn("commands", spec)
             self.assertEqual(spec["commands"]["verify_installed"]["file"], "adapter.py")
+
+    def test_cli_rejects_output_over_the_bounded_frame_size(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "noisy.py"
+            script.write_text(
+                "import sys\n"
+                "sys.stdout.write('x' * %d)\n" % (MAX_SCRIPT_STDOUT_BYTES + 1),
+                encoding="utf-8",
+            )
+            frame = invoke_script(root, "noisy", self._context(), timeout_sec=3)
+        self.assertEqual(frame["status"], "FAILED")
+        self.assertEqual(frame["error_code"], "OUTPUT_TOO_LARGE")
+        self.assertTrue(frame["nonce"])
+
+    def test_cli_bounds_stderr_and_requires_one_json_object(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "noisy.py"
+            script.write_text(
+                "import sys\n"
+                "print('[]')\n"
+                "sys.stderr.write('x' * %d)\n" % (MAX_SCRIPT_STDERR_BYTES + 1),
+                encoding="utf-8",
+            )
+            oversized = invoke_script(root, "noisy", self._context(), timeout_sec=3)
+            script.write_text("print('[]')\n", encoding="utf-8")
+            scalar = invoke_script(root, "noisy", self._context(), timeout_sec=3)
+        self.assertEqual(oversized["error_code"], "OUTPUT_TOO_LARGE")
+        self.assertEqual(scalar["error_code"], "INVALID_JSON")
+
+    def test_cli_rejects_an_oversized_json_input_before_starting(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "must-not-run.py"
+            script.write_text("raise SystemExit(9)\n", encoding="utf-8")
+            frame = invoke_script(root, "must-not-run",
+                                  {"task_id": "task-1", "blob": "x" * MAX_SCRIPT_INPUT_BYTES})
+        self.assertEqual(frame["error_code"], "INPUT_TOO_LARGE")
 
     def test_unresolved_variable_is_rejected(self):
         with tempfile.TemporaryDirectory() as root:
