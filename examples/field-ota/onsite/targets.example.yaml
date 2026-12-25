@@ -1,11 +1,10 @@
 # Copy to a private file. Select the serial links by their verified local names.
+# CAN currently has one verified example target. Copy this item only after
+# the second controller and its address have been verified on the site.
 can:
   - id: glove-left
     parameters: {interface: can0, tx_id: 18, rx_id: 19}
     resources: [can0]
-  - id: glove-right
-    parameters: {interface: can1, tx_id: 18, rx_id: 19}
-    resources: [can1]
 uart:
   - id: gripper
     parameters: {port: /dev/ttyUSB_S32, baud: 115200}
