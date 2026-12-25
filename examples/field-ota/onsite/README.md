@@ -97,3 +97,10 @@ ssh -L 8767:127.0.0.1:28741 <field-user>@<field-host>
 ~~~
 
 浏览器访问 http://127.0.0.1:8767/ 后输入令牌。远程直连必须携带 Authorization: Bearer <token>，未认证的 /api/ota/... 请求返回 401。
+
+
+## CAN 只读探针的现场约束
+
+CAN 示例使用 `can1`、`tx_id: 18` 和 `rx_id: 18`。真实设备在 `0x012` 上回应版本请求，资料目录中的旧 `mcu_version` 二进制与当前源码和现场报文不一致，因此脚本集改用自带的 `tools/can_probe.py`。探针只发送停止周期上报帧和版本查询帧，不发送 `OTA_FUNC_START`、固件包或任何刷写命令，也不会修改 `/opt/mcu/ota.log`。协议细节见 [CAN_PROTOCOL.md](CAN_PROTOCOL.md)。
+
+部署前先在目标节点检查 `ip -details link show can1` 和 `candump -L can1`。现场 `can0` 处于 `ERROR-PASSIVE` 时不能据此判断设备无响应，也不能把它加入已验证目标。

@@ -13,6 +13,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent / "tools"
 VERSION = r"[vV]?(\d+(?:\.\d+){2})(?:_[\w.-]+)?"
+CAN_SFF_MASK = 0x7FF
 PATTERNS = {
     # CAN and mcucfg also print the tool or SDK version. Never use it.
     "can": r"^\s*(?:mcu(?: firmware)? version|固件版本|MCU版本)\s*[:：]\s*",
@@ -27,6 +28,30 @@ class NoResponse(ValueError):
     """The configured reader ran, but the target did not respond."""
 
 
+def parse_can_id(value):
+    """Parse a standard CAN arbitration ID from decimal or 0x notation."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        text = str(value).strip()
+        parsed = int(text, 16 if text.lower().startswith("0x") else 10)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("CAN ID must be decimal or 0x-prefixed integer") from exc
+    if not 0 <= parsed <= CAN_SFF_MASK:
+        raise ValueError("standard CAN ID must be in range 0..0x7ff")
+    return parsed
+
+
+def positive_millis(value, name, maximum):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if parsed < 0 or parsed > maximum:
+        raise ValueError(f"{name} must be in range 0..{maximum}")
+    return parsed
+
+
 def read_command(kind, params):
     if kind == "deb":
         return ["dpkg-query", "-W", "-f=${Status} ${Version}", "puppeteer-driver"]
@@ -36,7 +61,16 @@ def read_command(kind, params):
         bus = params["interface"]
         if not re.fullmatch(r"can[0-9]+", bus):
             raise ValueError("invalid CAN interface")
-        return [str(TOOLS / "mcu_version"), bus, str(int(params["tx_id"])), str(int(params["rx_id"]))]
+        command = [sys.executable, "-B", str(TOOLS / "can_probe.py"),
+                   bus, str(parse_can_id(params["tx_id"])),
+                   str(parse_can_id(params["rx_id"]))]
+        if "timeout_ms" in params:
+            command.extend(["--timeout-ms", str(positive_millis(params["timeout_ms"], "timeout_ms", 60000))])
+        if "drain_ms" in params:
+            command.extend(["--drain-ms", str(positive_millis(params["drain_ms"], "drain_ms", 5000))])
+        if params.get("strict_rx_id") is True:
+            command.append("--strict-rx-id")
+        return command
     if kind != "uart":
         raise ValueError("unsupported query")
     return [sys.executable, "-B", str(TOOLS / "ota_update_gripper.py"), "--check-only",
@@ -80,7 +114,24 @@ def parse_version(kind, output):
     return match[2], match[1]
 
 
-def query(kind, params):
+def parse_can_response(output):
+    match = re.search(
+        r"CAN response:\s*id=0x([0-9a-f]+)\s+configured_rx=0x([0-9a-f]+)\s+payload=([0-9a-f]+)",
+        output, re.I)
+    if not match:
+        return {}
+    response_id = int(match.group(1), 16)
+    configured_rx = int(match.group(2), 16)
+    return {
+        "response_id": response_id,
+        "rx_id": configured_rx,
+        "configured_rx_id": configured_rx,
+        "rx_id_mismatch": response_id != configured_rx,
+        "payload": match.group(3).lower(),
+    }
+
+
+def query(kind, params, return_details=False):
     if kind == "usb":
         return usb_version(params)
     # Vendor tools create or rotate files in their working directory.
@@ -93,12 +144,19 @@ def query(kind, params):
         if "mcu not response" in detail.lower() or "无响应" in detail:
             raise NoResponse(message)
         raise ValueError(message)
-    return parse_version(kind, proc.stdout)
+    parsed = parse_version(kind, proc.stdout)
+    if return_details and kind == "can":
+        return (*parsed, parse_can_response(proc.stdout))
+    return parsed
 
 
 def observe(params):
-    version, raw = query(params["category"], params)
-    attributes = {"raw_version": raw, "operation": "verify_only"}
+    if params["category"] == "can":
+        version, raw, can_details = query(params["category"], params, return_details=True)
+    else:
+        version, raw = query(params["category"], params)
+        can_details = {}
+    attributes = {"raw_version": raw, "operation": "verify_only", **can_details}
     health = "已读版本，仅核验"
     if params["category"] == "network":
         # The manifest key for a network bundle is independent of its MCU's version.

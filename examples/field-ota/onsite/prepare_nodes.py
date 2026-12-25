@@ -2,6 +2,7 @@
 """Build separate device readback, file delivery or isolated dpkg node configs."""
 import argparse
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -13,8 +14,32 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from build_instances import CASCADE, CATEGORIES, adapter_hash, generate, write_json
 
-TOOLS = {"can": "mcu_version", "usb": "ota_update_glove.py",
+TOOLS = {"usb": "ota_update_glove.py",
          "uart": "ota_update_gripper.py", "network": "mcucfg"}
+CAN_SFF_MASK = 0x7FF
+
+
+def parse_can_id(value):
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        text = str(value).strip()
+        parsed = int(text, 16 if text.lower().startswith("0x") else 10)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("CAN ID must be decimal or 0x-prefixed integer") from exc
+    if not 0 <= parsed <= CAN_SFF_MASK:
+        raise ValueError("standard CAN ID must be in range 0..0x7ff")
+    return parsed
+
+
+def bounded_int(value, name, maximum):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if parsed < 0 or parsed > maximum:
+        raise ValueError(f"{name} must be in range 0..{maximum}")
+    return parsed
 
 
 def install_program(cfg, category, latest, mode):
@@ -36,7 +61,17 @@ def install_program(cfg, category, latest, mode):
     else:
         flow = {"switch": ["verify_installed"]}
         capabilities = {"probe": source, "verify_installed": source}
-        if category in TOOLS:
+        if category == "can":
+            # The vendor mcu_version binary in the archive predates the checked
+            # source and sends the wrong arbitration ID. Use the audited
+            # SocketCAN probe which follows the observed 0x05 00 02 protocol.
+            tool = "can_probe.py"
+            path = directory / "tools" / tool
+            path.parent.mkdir(exist_ok=True)
+            shutil.copyfile(HERE / tool, path)
+            path.chmod(0o700)
+            deps = ["tools/" + tool]
+        elif category in TOOLS:
             tool = TOOLS[category]
             path = directory / "tools" / tool
             path.parent.mkdir(exist_ok=True)
@@ -108,14 +143,31 @@ def device_targets(category, rows):
         raise ValueError("empty target list for " + category)
     result = []
     for row in rows:
+        if not isinstance(row, dict) or not row.get("id"):
+            raise ValueError("each target requires a non-empty id")
         params = dict(row.get("parameters", {}), category=category)
         if category in ("uart", "usb"):
             port = params.get("port", "")
             if not port.startswith("/dev/") or "REPLACE_" in port:
                 raise ValueError("configure the actual serial device for " + category)
             params.setdefault("baud", 115200)
-        if category == "can" and not {"interface", "tx_id", "rx_id"} <= params.keys():
-            raise ValueError("CAN requires interface, tx_id and rx_id")
+        if category == "can":
+            required = {"interface", "tx_id", "rx_id"}
+            if not required <= params.keys():
+                raise ValueError("CAN requires interface, tx_id and rx_id")
+            if not isinstance(params["interface"], str) or not re.fullmatch(r"can[0-9]+", params["interface"]):
+                raise ValueError("CAN interface must match can[0-9]+")
+            params["tx_id"] = parse_can_id(params["tx_id"])
+            params["rx_id"] = parse_can_id(params["rx_id"])
+            if "strict_rx_id" in params and not isinstance(params["strict_rx_id"], bool):
+                raise ValueError("CAN strict_rx_id must be boolean")
+            if "timeout_ms" in params:
+                params["timeout_ms"] = bounded_int(params["timeout_ms"], "timeout_ms", 60000)
+            if "drain_ms" in params:
+                params["drain_ms"] = bounded_int(params["drain_ms"], "drain_ms", 5000)
+            resources = row.get("resources", [])
+            if not isinstance(resources, list) or params["interface"] not in resources:
+                raise ValueError("CAN resources must include its interface")
         result.append(dict(row, parameters=params))
     return result
 

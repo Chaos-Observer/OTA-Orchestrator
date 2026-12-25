@@ -20,13 +20,92 @@ from tests import test_field_instances_crud as fixtures
 SITE = Path(__file__).resolve().parents[1] / "examples" / "field-ota" / "onsite"
 with patch.object(sys, "path", [str(SITE), *sys.path]):
     import audit_archives
+    import can_probe
     import deb_lab
     import inspect_device as reader
     import prepare_nodes
     import stage_release
 
 
+class CanProbeTests(unittest.TestCase):
+    def test_parse_ids_and_ignore_non_data_frames(self):
+        self.assertEqual(can_probe.parse_can_id("18"), 18)
+        self.assertEqual(can_probe.parse_can_id("0x12"), 18)
+        self.assertEqual(can_probe.parse_can_id("018"), 18)
+        for value in ("-1", "0x800", "abc", True):
+            with self.assertRaises(ValueError):
+                can_probe.parse_can_id(value)
+        payload = b"\x05\x02\x00\x01\x01\x02"
+        raw = can_probe.FRAME.pack(0x12, len(payload), payload.ljust(8, b"\0"))
+        self.assertEqual(can_probe.unpack_frame(raw), (0x12, payload))
+        for can_id in (can_probe.CAN_RTR_FLAG | 0x12, can_probe.CAN_ERR_FLAG | 0x12,
+                       can_probe.CAN_EFF_FLAG | 0x12):
+            raw = can_probe.FRAME.pack(can_id, len(payload), payload.ljust(8, b"\0"))
+            self.assertIsNone(can_probe.unpack_frame(raw))
+
+    def test_query_accepts_response_on_request_id(self):
+        payload = b"\x05\x02\x00\x01\x01\x02"
+        frame = can_probe.FRAME.pack(0x12, len(payload), payload.ljust(8, b"\0"))
+
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                self.address = address
+
+            def send(self, data):
+                self.sent.append(data)
+
+            def recv(self, size):
+                return frame
+
+            def close(self):
+                self.closed = True
+
+        sock = FakeSocket()
+        with patch.object(can_probe.socket, "socket", return_value=sock), \
+                patch.object(can_probe.select, "select", return_value=([sock], [], [])):
+            result = can_probe.query("can1", 0x12, 0x13, timeout_ms=100, drain_ms=0)
+        self.assertEqual(result["version"], "0.1.1")
+        self.assertEqual(result["response_id"], 0x12)
+        self.assertTrue(result["rx_id_mismatch"])
+        self.assertEqual(len(sock.sent), 2)
+        self.assertEqual(can_probe.FRAME.unpack(sock.sent[0])[2][:4], can_probe.STOP_REPORT)
+        self.assertEqual(can_probe.FRAME.unpack(sock.sent[1])[2][:3], can_probe.VERSION_QUERY)
+        self.assertTrue(sock.closed)
+
+    def test_query_timeout_includes_observed_frames(self):
+        class FakeSocket:
+            def setsockopt(self, *args): pass
+            def bind(self, address): pass
+            def send(self, data): pass
+            def recv(self, size): return b""
+            def close(self): pass
+        sock = FakeSocket()
+        with patch.object(can_probe.socket, "socket", return_value=sock), \
+                patch.object(can_probe.select, "select", return_value=([], [], [])):
+            with self.assertRaisesRegex(can_probe.CanProbeError, r"can1.*tx=0x012.*rx=0x013.*no frames"):
+                can_probe.query("can1", 0x12, 0x13, timeout_ms=1, drain_ms=0)
+
+
 class ReaderTests(unittest.TestCase):
+    def test_can_response_details_are_preserved_for_diagnostics(self):
+        details = reader.parse_can_response(
+            "MCU version: V0.1.1\nCAN response: id=0x012 configured_rx=0x013 payload=050200010102\n")
+        self.assertEqual(details["response_id"], 18)
+        self.assertEqual(details["rx_id"], 19)
+        self.assertTrue(details["rx_id_mismatch"])
+        self.assertEqual(details["payload"], "050200010102")
+
+        command = reader.read_command("can", {"interface": "can1", "tx_id": "0x12",
+                                             "rx_id": "018", "timeout_ms": 1200, "drain_ms": 150})
+        self.assertEqual(command[-6:], ["can1", "18", "18", "--timeout-ms", "1200", "--drain-ms", "150"][-6:])
+
     def test_readback_never_accepts_a_tool_version(self):
         for kind, output in (("can", "version: V1.0.3\nmcu not response"),
                              ("network", "SDK version: V1.2.3"),
@@ -46,8 +125,8 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(result["status"], "SUCCESS")
             self.assertFalse(result["data"]["online"])
             self.assertIn("mcu not response", result["data"]["attributes"]["reason"])
-            self.assertEqual(Path(run.call_args.args[0][0]).name, "mcu_version")
-            self.assertEqual(run.call_args.args[0][1:], ["can0", "18", "19"])
+            self.assertEqual(Path(run.call_args.args[0][2]).name, "can_probe.py")
+            self.assertEqual(run.call_args.args[0][3:], ["can0", "18", "19"])
             self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
             result = reader.inspect(dict(action="verify_installed", parameters=params))
             self.assertEqual(result["error_code"], "FIELD_QUERY_FAILED")
@@ -117,6 +196,14 @@ class FieldDeploymentTests(unittest.TestCase):
             spec = resolve(obj.script_ref.script_dir, extra_entries=["probe"])
             self.assertEqual(spec["workflow"], {"switch": ["verify_installed"]})
             self.assertEqual(obj.monitoring["mode"], "manual")
+        can_file = next(p for p in instances if "can" in p.name)
+        can_obj = load_instance(str(can_file))
+        self.assertEqual(can_obj.targets[0]["parameters"]["interface"], "can1")
+        self.assertEqual(can_obj.targets[0]["parameters"]["tx_id"], 18)
+        self.assertEqual(can_obj.targets[0]["parameters"]["rx_id"], 18)
+        can_script = Path(can_obj.script_ref.script_dir)
+        self.assertTrue((can_script / "tools/can_probe.py").is_file())
+        self.assertNotIn("mcu_version", {p.name for p in (can_script / "tools").iterdir()})
         prepare_nodes.build(self.source, self.root / "lab", mode="deb-lab")
         lab = load_instance(str(self.root / "lab/level_1/config/instances/lab-deb.yaml"))
         spec = resolve(lab.script_ref.script_dir)
@@ -126,6 +213,20 @@ class FieldDeploymentTests(unittest.TestCase):
                 patch.object(deb_lab.os, "geteuid", return_value=0, create=True):
             with self.assertRaisesRegex(ValueError, "unprivileged"):
                 deb_lab.install({})
+
+    def test_can_target_validation_is_strict_and_normalizes_ids(self):
+        row = {"id": "glove", "parameters": {"interface": "can1", "tx_id": "0x12", "rx_id": 18},
+               "resources": ["can1"]}
+        normalized = prepare_nodes.device_targets("can", [row])[0]["parameters"]
+        self.assertEqual((normalized["tx_id"], normalized["rx_id"]), (18, 18))
+        for bad in (
+                {**row, "parameters": {**row["parameters"], "interface": "can"}},
+                {**row, "parameters": {**row["parameters"], "tx_id": "0x800"}},
+                {**row, "parameters": {**row["parameters"], "strict_rx_id": "true"}},
+                {**row, "resources": ["can0"]},
+        ):
+            with self.assertRaises(ValueError):
+                prepare_nodes.device_targets("can", [bad])
 
     def test_real_executor_checks_disk_and_restores_old_release(self):
         prepare_nodes.build(self.source, self.output, mode="delivery")
