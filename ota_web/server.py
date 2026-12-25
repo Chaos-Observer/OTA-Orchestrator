@@ -15,6 +15,8 @@ import hmac
 import json
 import mimetypes
 import os
+from pathlib import Path
+import stat
 import re
 import sys
 import threading
@@ -1847,6 +1849,24 @@ class OtaHandler(BaseHTTPRequestHandler):
         }
 
 
+def _read_token_file(path):
+    if not path:
+        return ""
+    token_path = Path(path).expanduser()
+    try:
+        mode = token_path.stat().st_mode
+        if os.name != "nt" and mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise ValueError("token file must be readable only by its owner")
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError("cannot read token file: %s" % exc) from exc
+    if not token:
+        raise ValueError("token file is empty")
+    if any(ord(ch) < 0x20 for ch in token):
+        raise ValueError("token file contains control characters")
+    return token
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="OTA Web 管理界面（标准库，无第三方依赖）")
     p.add_argument("--home", help="使用节点工作空间")
@@ -1856,11 +1876,19 @@ def main(argv=None) -> int:
     p.add_argument("--level", type=int, default=1)
     p.add_argument("--node", default="")
     p.add_argument("--token", default="", help="Bearer token；不设则无认证")
+    p.add_argument("--token-file", default="", help="read Bearer token from a private file")
     p.add_argument("--writable", action="store_true", help="允许写操作（默认只读）")
     p.add_argument("--script-dir", default="", help="执行器脚本目录")
     p.add_argument("--upper-state", default="", help="级联上报上级状态目录")
     p.add_argument("--config-root", default="config", help="配置文件根目录")
     a = p.parse_args(argv)
+    if a.token and a.token_file:
+        p.error("--token and --token-file cannot be used together")
+    if a.token_file:
+        try:
+            a.token = _read_token_file(a.token_file)
+        except ValueError as exc:
+            p.error(str(exc))
     workspace = None
     if a.home:
         from ota import Workspace

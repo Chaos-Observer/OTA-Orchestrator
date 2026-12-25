@@ -650,11 +650,13 @@ def cmd_web(args) -> int:
     return web_main((["--home", args.home] if args.home else []) + [
         "--state-root", getattr(args, "state_root", STATE_ROOT), "--host", args.host,
         "--port", str(args.port), "--level", str(args.level),
-        "--node", args.node, "--token", args.token,
+        "--node", args.node,
         "--script-dir", args.script_dir,
         "--upper-state", args.upper_state,
         "--config-root", getattr(args, "config_root", CONFIG_ROOT),
-    ] + (["--writable"] if args.writable else []))
+    ] + (["--token-file", args.token_file] if getattr(args, "token_file", "") else [])
+      + (["--token", args.token] if getattr(args, "token", "") else [])
+      + (["--writable"] if args.writable else []))
 
 
 def cmd_bundle(args) -> int:
@@ -982,6 +984,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--level", type=int, default=1)
     sp.add_argument("--node", default="")
     sp.add_argument("--token", default="")
+    sp.add_argument("--token-file", default="")
     sp.add_argument("--writable", action="store_true", help="允许写操作（默认只读）")
     sp.add_argument("--script-dir", default="")
     sp.add_argument("--upper-state", default="")

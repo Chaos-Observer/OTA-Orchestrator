@@ -22,7 +22,7 @@ targets.example.yaml 只提供字段和安全占位符。不要把真实账号�
 
 ## Web
 
-服务建议绑定 127.0.0.1，并从 SSH 建本地隧道。
+现场 Web 通常由另一台运维机器访问。推荐使用下面的启动脚本绑定现场节点的可达地址，并把工作空间令牌放在文件中。
 
     ssh -L 8767:127.0.0.1:<web端口> <现场用户>@<现场主机>
 
@@ -49,3 +49,47 @@ targets.example.yaml 只提供字段和安全占位符。不要把真实账号�
 本示例不会对真实设备刷写固件。CAN 无回包、USB 版本高于档案、DEB 宿主版本不一致和网口版本映射未确认时都会拒绝。要接入真实刷写，必须单独审核每类设备的 precheck、stage/apply、verify、failure 和 rollback 入口。
 
 deb_lab.py 仅用于 ARM64 的隔离验收。它使用 --unshare-all、无网络、独立 dpkg 数据库和只读宿主 libc。禁止把该流程改成宿主 dpkg -i。
+
+
+## 标准脚本集接口
+
+业务协议由脚本集实现，编排器只负责调度、并发、租约、重试、回执校验和级联聚合。推荐在 script.yaml 中声明 commands，每个逻辑入口都可以指向独立脚本或可执行文件：
+
+~~~yaml
+protocol_version: "2.0"
+workflow:
+  switch: [verify_installed, stage, apply, verify]
+commands:
+  verify_installed:
+    file: inspect_device.py
+    args: ["--entry", "verify_installed", "--port", "\${parameters.port}"]
+    env:
+      OTA_DEVICE_ID: "\${device_id}"
+  apply:
+    file: vendor_loader
+    args: ["--device", "\${device_id}", "--artifact-dir", "\${artifact_dir}"]
+~~~
+
+参数以数组传递，编排器不经过 shell。支持的变量包括 device_id、instance_id、target_version、artifact_dir、work_dir 和 parameters.<name>。任何未解析变量都会在执行前拒绝。脚本从 stdin 读取统一 JSON 请求，从 stdout 返回统一 JSON 回执。真实设备协议、厂商工具和刷写动作都放在脚本或可执行文件中。
+
+capabilities 仍可用于只需要一个文件、没有参数的入口。新脚本集优先使用 commands，文件摘要和命令定义会一起写入运行快照，迁移实例时可以复现同一套入口。
+
+## CAN 示例范围
+
+targets.example.yaml 只保留一个 glove-left 示例。确认第二个控制器的接口、地址和资源后，再复制该条目。当前现场验证只读取版本和链路状态，没有执行 CAN 刷写，也不能把双 CAN 视为已支持能力。
+
+## 从另一台机器访问 Web
+
+现场 Web 默认监听 0.0.0.0，因此可以由同网段机器访问。建议使用：
+
+~~~bash
+python examples/field-ota/onsite/serve_web.py <workspace> 28741 --host 0.0.0.0
+~~~
+
+脚本从 <workspace>/web.token 读取令牌，令牌不会出现在进程参数中。生产环境应放在 HTTPS 反向代理后。临时运维可以使用 SSH 隧道：
+
+~~~bash
+ssh -L 8767:127.0.0.1:28741 <field-user>@<field-host>
+~~~
+
+浏览器访问 http://127.0.0.1:8767/ 后输入令牌。远程直连必须携带 Authorization: Bearer <token>，未认证的 /api/ota/... 请求返回 401。
