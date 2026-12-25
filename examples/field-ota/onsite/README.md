@@ -14,6 +14,10 @@
     python examples/field-ota/onsite/prepare_nodes.py --source <材料目录> --output <delivery目录> --delivery
     python examples/field-ota/onsite/prepare_nodes.py --source <材料目录> --output <deb-lab目录> --deb-lab
 
+把生成目录复制到 Linux 节点时要保留工具的可执行位。不能保留时，在节点上执行下面的修复命令，再运行 `workspace check`：
+
+    find <workspace>/config/scripts -path '*/tools/*' -type f -exec chmod 700 {} +
+
 targets.example.yaml 只提供字段和安全占位符。不要把真实账号、令牌、序列号、私有 IP 或串口身份提交到仓库。
 
 ## 现场程序契约
