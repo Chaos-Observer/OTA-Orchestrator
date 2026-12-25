@@ -69,12 +69,15 @@ def discover(source: Path, category: str):
     if not folder.is_dir():
         raise FileNotFoundError(folder)
     groups: dict[str, list[Path]] = {}
-    all_files = [p for p in folder.rglob("*") if p.is_file()]
+    all_files = [p for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+                 and p.suffix.lower() not in {".pyc", ".pyo"}]
     if category == "can":
         for sub in sorted(p for p in folder.iterdir() if p.is_dir()):
             m = re.search(r"_V(\d+(?:\.\d+)+)_", sub.name)
             if m:
-                groups[m.group(1)] = sorted(p for p in sub.rglob("*") if p.is_file())
+                if m.group(1) in groups:
+                    raise ValueError("duplicate CAN version: " + m.group(1))
+                groups[m.group(1)] = sorted(p for p in all_files if sub in p.parents)
     elif category in ("uart", "usb"):
         for p in all_files:
             v = version_from_name(category, p.name)
@@ -86,7 +89,9 @@ def discover(source: Path, category: str):
     elif category == "deb":
         for p in all_files:
             v = version_from_name(category, p.name)
-            if v:
+            if v and p.suffix.lower() == ".deb":
+                if v in groups:
+                    raise ValueError("duplicate DEB version: " + v)
                 groups[v] = [p]
     elif category == "network":
         for p in all_files:
@@ -110,15 +115,16 @@ def make_network_type(path: Path):
     path.write_text("""# 网络型设备升级包，设备协议由外部适配器实现\ntype_id: network_bundle\nbased_on_rule_version: \"1.0.0\"\nartifact_format: opaque_bundle\nhash_algorithm: sha256\npreconditions:\n  hardware_models: [field-aiplc-network]\n  min_current_version: \"0.0.0\"\n  network_reachable: required\napply_method:\n  mode: network_command\n  atomic: false\nrollback_method:\n  mode: adapter_defined\n  guarantee: best_effort\nself_accept_probe:\n  type: version_query\n  timeout_sec: 60\nallowed_strategy_range:\n  timeout_sec: {min: 30, max: 600, default: 180}\n  retry_count: {min: 0, max: 2, default: 1}\n  concurrency: {min: 0, max: 100, default: 1}\nverification:\n  method: hash\nscript_entrypoints: [precheck, fetch_artifacts, build_manifest, apply_update, self_accept, handle_failure, handle_rollback]\n""", encoding="utf8")
 
 
-def adapter_hash(directory: Path) -> str:
+def adapter_hash(directory: Path, names=None) -> str:
     h = hashlib.sha256()
-    for item in sorted(p for p in directory.rglob("*") if p.is_file()):
+    files = (directory / name for name in names) if names is not None else directory.rglob("*")
+    for item in sorted(p for p in files if p.is_file()):
         h.update(item.relative_to(directory).as_posix().encode())
         h.update(item.read_bytes())
     return "sha256:" + h.hexdigest()
 
 
-def generate(source: Path, output: Path, devices: int = 1):
+def generate(source: Path, output: Path, devices: int = 1, *, categories=None):
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"输出目录非空: {output}，请换目录或先清空")
     output.mkdir(parents=True, exist_ok=True)
@@ -131,19 +137,25 @@ def generate(source: Path, output: Path, devices: int = 1):
         shutil.copy2(ROOT / "config" / "types" / name, cfg / "types" / name)
     make_network_type(cfg / "types" / "network_bundle.yaml")
     adapter_dst = cfg / "scripts" / "field-rehearsal" / "1.0.0"
-    shutil.copytree(ADAPTER, adapter_dst)
+    shutil.copytree(ADAPTER, adapter_dst, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     adapter_digest = adapter_hash(adapter_dst)
     script_yaml = adapter_dst / "script.yaml"
     script_yaml.write_text(script_yaml.read_text(encoding="utf8").replace("sha256:field-rehearsal", adapter_digest), encoding="utf8")
     profile = {"source": str(source), "cascade": CASCADE, "categories": {}, "safety": {"mode": "rehearsal", "real_execution": False}}
     generated = []
     for key, spec in CATEGORIES.items():
+        if categories is not None and key not in categories:
+            continue
         versions = discover(source, key)
         set_id = "vs-field-" + key
         manifests = []
         for version, paths in versions:
             artifact_rows = []
+            names = set()
             for src in paths:
+                if src.name.casefold() in names:
+                    raise ValueError(f"duplicate artifact name in {key} {version}: {src.name}")
+                names.add(src.name.casefold())
                 dest = cfg / "archives" / set_id / version / src.name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dest)

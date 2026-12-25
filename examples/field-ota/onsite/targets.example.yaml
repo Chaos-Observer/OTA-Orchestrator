@@ -1,0 +1,24 @@
+# Copy to a private file. Select the serial links by their verified local names.
+can:
+  - id: glove-left
+    parameters: {interface: can0, tx_id: 18, rx_id: 19}
+    resources: [can0]
+  - id: glove-right
+    parameters: {interface: can1, tx_id: 18, rx_id: 19}
+    resources: [can1]
+uart:
+  - id: gripper
+    parameters: {port: /dev/ttyUSB_S32, baud: 115200}
+    resources: [gripper-uart]
+deb:
+  - id: line-driver
+usb:
+  - id: da-glove
+    parameters: {port: /dev/serial/by-id/REPLACE_WITH_DEVICE_ID, baud: 115200}
+    resources: [glove-cdc]
+network:
+  - id: aiplc
+    resources: [aiplc]
+    # Map reported MCU versions to archive keys only after confirmation by the supplier.
+    parameters:
+      reported_versions: {}
