@@ -47,11 +47,13 @@ def _validated(data):
     if not isinstance(data, dict) or type(data.get("online")) is not bool:
         raise ValueError("data.online 必须为布尔值")
     for key, cls in (("current_version", str), ("health", str),
-                     ("attributes", dict), ("upgrade_allowed", bool)):
+                     ("attributes", dict), ("upgrade_allowed", bool), ("version_comparable", bool)):
         if key in data and not isinstance(data[key], cls):
             raise ValueError("设备状态字段类型错误 " + key)
+    if "version_comparable" in data and not data.get("current_version"):
+        raise ValueError("version_comparable 需要同时提供 current_version")
     json.dumps(data, allow_nan=False)
-    return {k: data[k] for k in ("online", "current_version", "health", "attributes",
+    return {k: data[k] for k in ("online", "current_version", "version_comparable", "health", "attributes",
                                  "upgrade_allowed") if k in data}
 
 
@@ -64,6 +66,7 @@ def _observe(fw, iid, did, state, data, source, stamp, actor):
     for key in ("health", "attributes", "upgrade_allowed"):
         state.pop(key, None)
     if "current_version" in info:
+        state.pop("version_comparable", None)
         state["version_at"] = stamp
     state.update(info, source=source, observed_at=stamp)
     if info["online"]:
@@ -132,6 +135,7 @@ def inventory(fw, instance_id=None):
                 row["target_version"] = inst.target_version_ptr.version
                 row["version_matches"] = None
                 if (status == "online" and state.get("current_version") and
+                        state.get("version_comparable", True) and
                         now - state.get("version_at", float("-inf")) < cfg["stale_after_sec"]):
                     row["version_matches"] = state["current_version"] == row["target_version"]
                 if latest:

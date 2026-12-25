@@ -111,6 +111,20 @@ class Monitoring(unittest.TestCase):
         self.assertEqual(self.fw.store.busy_resources(self.now), {})
         self.assertIsNone(Daemon(self.fw).step()["probe"])
 
+    def test_version_comparison_requires_matching_version_domains(self):
+        report(self.fw, self.iid, "a", dict(online=True, current_version="vendor-119",
+                                          version_comparable=False), 990)
+        row = inventory(self.fw)[0]
+        self.assertEqual(row["current_version"], "vendor-119")
+        self.assertIsNone(row["version_matches"])
+        report(self.fw, self.iid, "a", dict(online=True), 991)
+        self.assertIsNone(inventory(self.fw)[0]["version_matches"])
+        report(self.fw, self.iid, "a", dict(online=True, current_version=row["target_version"]), 992)
+        self.assertIs(inventory(self.fw)[0]["version_matches"], True)
+        for bad in (dict(version_comparable=False), dict(version_comparable=1, current_version="1")):
+            with self.assertRaises(ValueError):
+                report(self.fw, self.iid, "a", dict(online=True, **bad), 993)
+
     def test_mode_gate_and_invalid_frames(self):
         with self.assertRaises(ValueError):
             report(self.fw, self.iid, "a", {"online": "true"})
