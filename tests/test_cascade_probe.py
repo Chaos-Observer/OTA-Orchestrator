@@ -55,8 +55,8 @@ class CascadeProbeTests(unittest.TestCase):
             created = create(fw, "all", timeout_sec=30)
             rid = created["request_id"]
             tree = [
-                {"node_id": "edge", "level": 2, "devices": []},
-                {"node_id": "leaf", "level": 3, "devices": []},
+                {"node_id": "edge", "level": 2, "devices": [], "path": ["edge"]},
+                {"node_id": "leaf", "level": 3, "devices": [], "path": ["edge", "leaf"]},
             ]
             result = {"request_id": rid, "node_id": "edge", "level": 2,
                       "tree": tree, "complete": True}
@@ -66,7 +66,29 @@ class CascadeProbeTests(unittest.TestCase):
             self.assertEqual(snapshot["status"], "complete")
             self.assertEqual([node["node_id"] for node in snapshot["tree"]],
                              ["line", "edge", "leaf"])
+            self.assertEqual([node["path"] for node in snapshot["tree"]],
+                             [["line"], ["line", "edge"], ["line", "edge", "leaf"]])
             self.assertEqual(outgoing_results(fw), [])
+            fw.close()
+
+    def test_aggregation_repairs_legacy_flat_descendant_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            fw = make_framework(1, "line", state_root=str(Path(root) / "state"))
+            class WorkspaceStub:
+                children = {"edge": {"level": 2}}
+            fw.workspace = WorkspaceStub()
+            created = create(fw, "all", timeout_sec=30)
+            rid = created["request_id"]
+            # Older senders put only the node itself in each path entry.
+            tree = [
+                {"node_id": "edge", "level": 2, "devices": [], "path": ["edge"]},
+                {"node_id": "leaf", "level": 3, "devices": [], "path": ["leaf"]},
+            ]
+            accept_results(fw, "edge", [{"request_id": rid, "node_id": "edge",
+                "level": 2, "tree": tree, "complete": True}])
+            snapshot = get(fw, rid)
+            self.assertEqual([node["path"] for node in snapshot["tree"]],
+                             [["line"], ["line", "edge"], ["line", "edge", "leaf"]])
             fw.close()
 
     def test_result_must_contain_authenticated_child_and_collision_is_rejected(self):
@@ -79,7 +101,8 @@ class CascadeProbeTests(unittest.TestCase):
             rid = created["request_id"]
             with self.assertRaises(ValueError):
                 accept_results(fw, "edge", [{"request_id": rid, "node_id": "edge",
-                    "level": 2, "tree": [{"node_id": "other", "level": 2, "devices": []}],
+                    "level": 2, "tree": [{"node_id": "other", "level": 2, "devices": [],
+                        "path": ["edge", "other"]}],
                     "complete": True}])
             request = {"request_id": rid, "root_node": "other", "scope": "all",
                        "expires_at": time.time() + 30}

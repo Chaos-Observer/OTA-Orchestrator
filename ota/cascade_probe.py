@@ -150,6 +150,7 @@ def _validate_tree(tree: Any) -> None:
         node_id = node.get("node_id")
         level = node.get("level")
         devices = node.get("devices")
+        path = node.get("path")
         if (
             not isinstance(node_id, str)
             or ID.fullmatch(node_id) is None
@@ -158,8 +159,13 @@ def _validate_tree(tree: Any) -> None:
             or not isinstance(devices, list)
             or len(devices) > MAX_DEVICES_PER_NODE
             or node_id in seen
+            or not isinstance(path, list)
+            or not 1 <= len(path) <= MAX_LEVEL
+            or not all(isinstance(item, str) and ID.fullmatch(item) for item in path)
+            or len(set(path)) != len(path)
+            or path[-1] != node_id
         ):
-            raise ValueError("probe tree node identity or shape is invalid")
+            raise ValueError("probe tree node identity, path or shape is invalid")
         seen.add(node_id)
         total_devices += len(devices)
         if total_devices > MAX_TOTAL_DEVICES:
@@ -204,7 +210,8 @@ def _probe_local(fw, job: Dict[str, Any], fallback: str, actor: str) -> Dict[str
                     "health": latest.get("health", ""),
                 }
             )
-    result = {"node_id": fw.node_id, "level": fw.level, "devices": devices}
+    result = {"node_id": fw.node_id, "level": fw.level, "devices": devices,
+              "path": [fw.node_id]}
     _validate_tree([result])
     return result
 
@@ -217,13 +224,27 @@ def _complete(job: Dict[str, Any]) -> bool:
 
 def _aggregate(job: Dict[str, Any]) -> List[Dict[str, Any]]:
     tree: List[Dict[str, Any]] = []
-    if job.get("local"):
-        local = dict(job["local"])
-        local["path"] = [local["node_id"]]
-        tree.append(local)
-    for child in job.get("children", {}).values():
-        if child:
-            tree.extend(child.get("tree", []))
+    local = job.get("local") or {}
+    if local:
+        root = local["node_id"]
+        current = dict(local)
+        current["path"] = [root]
+        tree.append(current)
+        for child in job.get("children", {}).values():
+            if not child:
+                continue
+            child_root = child.get("node_id")
+            if not isinstance(child_root, str) or ID.fullmatch(child_root) is None:
+                raise ValueError("probe child subtree identity is invalid")
+            for item in child.get("tree", []):
+                node = dict(item)
+                node_path = item.get("path") or [item["node_id"]]
+                # Older nodes emitted a one-element path for every node. Add
+                # the direct child identity in that case while preserving a
+                # complete path produced by upgraded descendants.
+                prefix = [] if node_path[0] == child_root else [child_root]
+                node["path"] = [root, *prefix, *node_path]
+                tree.append(node)
     if len(tree) > MAX_TREE_NODES:
         raise ValueError("probe tree exceeds the node limit")
     _validate_tree(tree)
@@ -386,9 +407,10 @@ def accept_results(fw, child: str, results: Any) -> None:
             ):
                 raise ValueError("probe result source is invalid")
             _validate_tree(item["tree"])
-            if not any(
-                node["node_id"] == child and node["level"] == item["level"]
-                for node in item["tree"]
+            if not item["tree"] or not (
+                item["tree"][0]["node_id"] == child
+                and item["tree"][0]["level"] == item["level"]
+                and item["tree"][0]["path"] == [child]
             ):
                 raise ValueError("probe result tree does not contain its source node")
             job = _load(fw, item["request_id"])

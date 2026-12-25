@@ -128,4 +128,4 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
   'http://<root-host>:<web-port>/api/ota/cascade/devices/probe?request_id=<request-id>'
 ```
 
-`scope` 支持 `all`，也支持按 `node_ids`、绝对 `levels`、`instance_ids` 和 `device_ids` 筛选。返回 `tree` 是节点聚合列表，每个节点包含设备版本、在线状态、版本匹配结果、探针结果和设备属性。`status` 为 `complete` 时表示所有已连接的直属下级都返回了结果，`pending_children` 表示仍在等待的直属下级。超时后结果仍保留，状态会标为 `timeout`，已经收到的节点结果不会丢失。
+`scope` 支持 `all`，也支持按 `node_ids`、绝对 `levels`、`instance_ids` 和 `device_ids` 筛选。返回 `tree` 是节点聚合列表，节点的 `path` 从本次请求根节点开始并以当前节点结束。每个节点包含设备版本、在线状态、版本匹配结果、探针结果和设备属性。`status` 为 `complete` 时表示所有已连接的直属下级都返回了结果，`pending_children` 表示仍在等待的直属下级。超时后结果仍保留，状态会标为 `timeout`，已经收到的节点结果不会丢失。
