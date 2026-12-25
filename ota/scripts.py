@@ -128,7 +128,7 @@ def _resolve_argv(path: str) -> List[str]:
 
 
 def invoke_script(script_dir: str, entrypoint: str, context: Dict,
-                  timeout_sec: int = 60) -> Dict:
+                  timeout_sec: int = 60, command: Optional[Dict] = None) -> Dict:
     """调用脚本集入口（示例实现：执行目录下同名可执行文件/脚本）。
 
     框架不解释脚本内容，只把上下文以 JSON 通过 stdin 传入，
@@ -137,7 +137,9 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
     不让异常逸出导致任务卡在 RUNNING。
     """
     from .script_contract import entry_file
-    path = entry_file(script_dir, entrypoint)
+    command = command or {}
+    command_file = command.get("file", entrypoint)
+    path = entry_file(script_dir, command_file)
 
     def failure_frame(code, log=""):
         # 失败路径也必须满足回传契约，否则严格契约校验会抛异常、任务卡在 RUNNING
@@ -153,7 +155,9 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
     if not os.path.exists(path):
         # 脚本缺失是执行失败，不是 API 错误：返回合法失败帧，任务进 WAIT_CONFIRM
         return failure_frame("SCRIPT_NOT_FOUND", path)
-    argv = _resolve_argv(path)
+    argv = _resolve_argv(path) + list(command.get("args", []))
+    env = os.environ.copy()
+    env.update(command.get("env", {}))
     try:
         proc = subprocess.run(
             argv,
@@ -161,6 +165,7 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
             text=True, encoding="utf-8", errors="strict",
             capture_output=True,
             timeout=timeout_sec,
+            env=env,
         )
     except UnicodeError as exc:
         return failure_frame("INVALID_JSON", str(exc))

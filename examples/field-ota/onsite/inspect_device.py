@@ -146,11 +146,17 @@ def inspect(ctx):
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--entry", default="")
+    args = parser.parse_args()
     request = json.load(sys.stdin)
     try:
+        if args.entry and request.get("entrypoint") != args.entry:
+            raise ValueError("entrypoint mismatch: expected %s" % args.entry)
         result = inspect(request)
     except (ValueError, TypeError, KeyError) as error:
-        result = {"status": "REJECTED", "error_code": "FIELD_CONFIG", "message": str(error)[:160]}
+        result = {"status": "REJECTED", "error_code": "FIELD_ENTRY_MISMATCH" if "entrypoint mismatch" in str(error) else "FIELD_CONFIG", "message": str(error)[:160]}
     result.update(task_id=request["task_id"], operation_id=request["operation_id"],
                   protocol_version="2.0", timestamp=datetime.now(timezone.utc).isoformat(),
                   nonce=uuid.uuid4().hex)

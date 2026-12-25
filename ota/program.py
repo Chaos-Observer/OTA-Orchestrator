@@ -12,7 +12,7 @@ from .script_contract import _launch_declared, entry_file, _parse_ts
 STANDARD = ("probe", "precheck", "prepare", "execute", "query", "pause",
             "resume", "cancel", "verify", "on_failure", "rollback", "finalize")
 AUX = ("query", "pause", "resume", "cancel", "on_failure", "finalize")
-SECTIONS = ("workflow", "controls", "hooks", "parameters", "policy", "capabilities")
+SECTIONS = ("workflow", "controls", "hooks", "parameters", "policy", "capabilities", "commands")
 NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 
 
@@ -35,6 +35,26 @@ def validate_overrides(options):
             if not isinstance(name, str) or not NAME.fullmatch(name) or not (
                     value is False or (isinstance(value, str) and NAME.fullmatch(value))):
                 raise ValueError(key + " 需要入口名或 false")
+
+    commands = options.get("commands", {})
+    if not isinstance(commands, dict):
+        raise ValueError("commands must be an object")
+    for name, command in commands.items():
+        if not isinstance(name, str) or not NAME.fullmatch(name):
+            raise ValueError("commands entry name is invalid")
+        if not isinstance(command, dict):
+            raise ValueError("commands.%s must be an object" % name)
+        if set(command) - {"file", "args", "env"}:
+            raise ValueError("commands.%s has unknown fields" % name)
+        if not isinstance(command.get("file"), str) or not command["file"].strip():
+            raise ValueError("commands.%s.file must be a non-empty string" % name)
+        args = command.get("args", [])
+        env = command.get("env", {})
+        if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+            raise ValueError("commands.%s.args must be a string array" % name)
+        if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str)
+                                            for k, v in env.items()):
+            raise ValueError("commands.%s.env must be a string map" % name)
     for key, n in options.get("policy", {}).items():
         if type(n) is not int or n < (1 if key == "max_queries" else 0):
             raise ValueError("无效策略 " + key)
@@ -50,6 +70,66 @@ def digest(path):
         for block in iter(lambda: stream.read(131072), b""):
             h.update(block)
     return h.hexdigest()
+
+
+
+_VARIABLE = re.compile(r"\$\{([^{}]+)\}")
+
+
+def _variable_value(name, ctx):
+    roots = dict(ctx or {})
+    parameters = roots.get("parameters", {})
+    if not isinstance(parameters, dict):
+        parameters = {}
+    roots.setdefault("parameters", parameters)
+    target = roots.get("target_version", {})
+    if isinstance(target, dict):
+        roots["target_version"] = target.get("version", "")
+    runtime = roots.get("runtime", {})
+    if isinstance(runtime, dict):
+        for key, value in runtime.items():
+            roots.setdefault(key, value)
+    current = roots
+    for part in name.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            raise ValueError("unresolved command variable: " + name)
+    if isinstance(current, (dict, list, tuple, set)):
+        raise ValueError("command variable must be scalar: " + name)
+    return str(current)
+
+
+def expand_command_value(value, ctx):
+    if not isinstance(value, str):
+        raise ValueError("command argument must be a string")
+    return _VARIABLE.sub(lambda match: _variable_value(match.group(1), ctx), value)
+
+
+def _entry_path(directory, program):
+    if not isinstance(program, str) or not program or "\x00" in program:
+        raise ValueError("入口文件名无效")
+    root = os.path.realpath(os.path.abspath(directory))
+    candidate = os.path.realpath(os.path.abspath(os.path.join(directory, program)))
+    try:
+        if os.path.commonpath((root, candidate)) != root:
+            raise ValueError("入口文件必须位于脚本集目录")
+    except ValueError as exc:
+        raise ValueError("入口文件路径无效") from exc
+    return entry_file(directory, program)
+
+
+def resolve_command(spec, entry, ctx):
+    command = (spec.get("commands") or {}).get(entry)
+    if command is None:
+        program = spec["files"][entry]
+        return {"file": program["file"], "args": [], "env": {}}
+    return {
+        "file": command["file"],
+        "args": [expand_command_value(value, ctx) for value in command.get("args", [])],
+        "env": {key: expand_command_value(value, ctx)
+                for key, value in command.get("env", {}).items()},
+    }
 
 
 def resolve(directory, overrides=None, metadata=None, extra_entries=()):
@@ -88,16 +168,25 @@ def resolve(directory, overrides=None, metadata=None, extra_entries=()):
     extra = {k: v for k, v in {**cfg["controls"], **cfg["hooks"]}.items() if v}
     if any(k in extra for k in ("pause", "resume", "cancel")) and "query" not in extra:
         raise ValueError("异步控制需要 query")
+    commands = cfg.get("commands", {})
     active = [step for seq in flows.values() for step in seq] + list(extra.values()) + list(extra_entries)
     files = {}
+    command_snapshot = {}
     for step in dict.fromkeys(active):
-        program = cfg["capabilities"].get(step, step)
+        command = commands.get(step)
+        program = command.get("file") if command else cfg["capabilities"].get(step, step)
         if not program:
             raise ValueError("流程引用了已禁用的入口 " + step)
-        path = entry_file(directory, program)
+        path = _entry_path(directory, program)
         if not os.path.isfile(path) or not _launch_declared(path):
             raise ValueError("入口不存在或无法启动: " + program)
         files[step] = dict(file=os.path.basename(path), sha256=digest(path))
+        if command:
+            command_snapshot[step] = {
+                "file": os.path.basename(path),
+                "args": list(command.get("args", [])),
+                "env": dict(command.get("env", {})),
+            }
     schema = metadata.get("parameter_schema", {})
     defaults = describe(schema)
     deps = metadata.get("dependencies", [])
@@ -106,11 +195,13 @@ def resolve(directory, overrides=None, metadata=None, extra_entries=()):
     hashes = {}
     for name in deps:
         hashes[name] = digest(dependency(directory, name))
-    available = sorted(set(files) | {k for k, v in cfg["capabilities"].items() if v})
+    available = sorted(set(files) | {k for k, v in cfg["capabilities"].items() if v}
+                       | set(commands))
     return dict(protocol_version="2.0", workflow=flows, auxiliary=extra, files=files, entries=available,
                 dependencies=hashes, schema=schema,
                 parameters={**defaults, **cfg["parameters"]}, interval=cfg["policy"].get("query_interval_sec", 5),
                 max_queries=cfg["policy"].get("max_queries", 120),
+                commands=command_snapshot,
                 script_version=str(metadata.get("script_version", "")))
 
 

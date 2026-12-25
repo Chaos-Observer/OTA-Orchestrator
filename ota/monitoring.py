@@ -3,7 +3,7 @@ import json
 import math
 from uuid import uuid4
 
-from .program import NAME, context, resolve, validate_frame
+from .program import NAME, context, resolve, resolve_command, validate_frame
 from .scripts import invoke_script
 from .targets import target_index
 
@@ -159,7 +159,8 @@ def _run_probe(inst, target, cfg, token, fallback):
                 target_version={"version": inst.target_version_ptr.version},
                 script_version=inst.script_ref.script_version, parameters=target.get("parameters", {}))
     ctx = context(base, spec, dict(id=token, index=0, step=entry, data={}), "probe")
-    frame = invoke_script(directory, spec["files"][entry]["file"], ctx, cfg["timeout_sec"])
+    command = resolve_command(spec, entry, ctx)
+    frame = invoke_script(directory, entry, ctx, cfg["timeout_sec"], command=command)
     if isinstance(frame, dict) and "operation_id" not in frame and frame.get("error_code"):
         raise ValueError(str(frame["error_code"]))
     validate_frame(frame, ctx)

@@ -46,9 +46,13 @@ def install_program(cfg, category, latest, mode):
     # Hash only executable inputs, excluding metadata that embeds this digest.
     files = sorted(set(capabilities.values()))
     digest = adapter_hash(directory, files + deps)
+    commands = {
+        entry: {"file": program, "args": ["--entry", entry]}
+        for entry, program in capabilities.items()
+    }
     meta = dict(protocol_version="2.0", script_set_id=set_id, script_version=version,
                 script_hash=digest, files=files, dependencies=deps, workflow=flow,
-                capabilities=capabilities)
+                capabilities=capabilities, commands=commands)
     write_json(directory / "script.yaml", meta)
     return dict(script_set_id=set_id, script_version=version, script_hash=digest,
                 script_dir="@config/" + rel.as_posix(), source="ops_maintained")

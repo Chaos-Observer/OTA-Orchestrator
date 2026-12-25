@@ -109,11 +109,17 @@ def install(ctx):
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--entry", default="")
+    args = parser.parse_args()
     request = json.load(sys.stdin)
     try:
+        if args.entry and request.get("entrypoint") != args.entry:
+            raise ValueError("entrypoint mismatch: expected %s" % args.entry)
         result = install(request)
     except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
-        result = {"status": "FAILED", "error_code": "FIELD_LAB_FAILED", "message": str(exc)[:300]}
+        result = {"status": "FAILED", "error_code": "FIELD_ENTRY_MISMATCH" if "entrypoint mismatch" in str(exc) else "FIELD_LAB_FAILED", "message": str(exc)[:300]}
     result.update(task_id=request["task_id"], operation_id=request["operation_id"],
                   protocol_version="2.0", timestamp=datetime.now(timezone.utc).isoformat(),
                   nonce=uuid.uuid4().hex)

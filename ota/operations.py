@@ -3,7 +3,7 @@ import os
 from uuid import uuid4
 
 from .models import RunStatus, TaskState
-from .program import context, digest, validate_frame
+from .program import context, digest, resolve_command, validate_frame
 from .scripts import parse_result
 
 
@@ -77,7 +77,8 @@ class Operation:
         except (ValueError, OSError) as exc:
             raise ProgramChanged(str(exc)) from exc
         ctx = context(dict(self.base, last_accepted_ts=last), self.spec, state, action)
-        frame = self.ex._invoke(self.directory, program["file"], ctx, self.timeout, self.tid, last)
+        command = resolve_command(self.spec, name, ctx)
+        frame = self.ex._invoke(self.directory, program["file"], ctx, self.timeout, self.tid, last, command)
         if "operation_id" not in frame and frame.get("error_code"):
             raise ValueError(str(frame["error_code"]))
         validate_frame(frame, ctx)

@@ -5,6 +5,7 @@
 真正驱动脚本集，并把结果回传给框架。脚本内容仍由运维维护，框架不解析。
 """
 
+import inspect
 import uuid
 import yaml
 
@@ -39,8 +40,8 @@ class ScriptRunner:
     """默认 runner：按脚本集协议调用磁盘上的入口（stdin JSON / stdout JSON）。"""
 
     def run(self, script_dir: str, entrypoint: str, context: Dict,
-            timeout_sec: int) -> Dict:
-        return invoke_script(script_dir, entrypoint, context, timeout_sec)
+            timeout_sec: int, command=None) -> Dict:
+        return invoke_script(script_dir, entrypoint, context, timeout_sec, command=command)
 
 
 class CallableRunner:
@@ -99,15 +100,29 @@ class Executor:
             "nonce": raw.get("nonce") or uuid.uuid4().hex,
         }
 
+    def _runner_call(self, script_dir: str, entry: str, ctx: Dict,
+                     timeout: int, command=None) -> Dict:
+        runner = self.runner.run
+        try:
+            signature = inspect.signature(runner)
+            accepts_command = ("command" in signature.parameters
+                               or any(p.kind == inspect.Parameter.VAR_KEYWORD
+                                      for p in signature.parameters.values()))
+        except (TypeError, ValueError):
+            accepts_command = False
+        if accepts_command:
+            return runner(script_dir, entry, ctx, timeout, command=command)
+        return runner(script_dir, entry, ctx, timeout)
+
     def _invoke(self, script_dir: str, entry: str, ctx: Dict,
-                timeout: int, tid: str, last_ts: str = "") -> Dict:
+                timeout: int, tid: str, last_ts: str = "", command=None) -> Dict:
         """调用脚本入口，任何异常都转成合法失败帧。
 
         审查发现：runner 抛异常（超时、脚本崩溃、返回非 dict）会从 execute_ready
         逸出，任务停在 PENDING/RUNNING 直到 tick 判超时。
         """
         try:
-            raw = self.runner.run(script_dir, entry, dict(ctx, last_accepted_ts=last_ts), timeout)
+            raw = self._runner_call(script_dir, entry, dict(ctx, last_accepted_ts=last_ts), timeout, command)
         except Exception as exc:
             return self._failed_frame(tid, "SCRIPT_ERROR:" + type(exc).__name__,
                                       {"log_ref": ("%s: %s" % (entry, exc))[:300]},
@@ -126,10 +141,10 @@ class Executor:
         return t.last_ts if t else ""
 
     def _side_effect(self, script_dir: str, entry: str, ctx: Dict,
-                     timeout: int) -> None:
+                     timeout: int, command=None) -> None:
         """清理类入口（handle_failure）：失败不影响框架状态。"""
         try:
-            self.runner.run(script_dir, entry, dict(ctx), timeout)
+            self._runner_call(script_dir, entry, dict(ctx), timeout, command)
         except Exception:
             pass
 
